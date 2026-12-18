@@ -6,6 +6,27 @@ use alacritty_config_derive::{ConfigDeserialize, SerdeReplace};
 /// Maximum scrollback amount configurable.
 pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
 
+#[derive(ConfigDeserialize, Serialize, Default, Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Scrollbar {
+    pub visibility: Visibility,
+    pub position: Position,
+}
+
+#[derive(ConfigDeserialize, Serialize, Default, Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(ConfigDeserialize, Serialize, Default, Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Position {
+    #[default]
+    Right,
+    Left,
+}
+
 /// Struct for scrolling related settings.
 #[derive(ConfigDeserialize, Serialize, Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Scrolling {

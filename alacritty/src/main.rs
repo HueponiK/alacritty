@@ -134,6 +134,11 @@ impl Drop for TemporaryFiles {
 /// Creates a window, the terminal state, PTY, I/O event loop, input processor,
 /// config change monitor, and runs the main display loop.
 fn alacritty(mut options: Options) -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
+    if options.can_reuse() && ipc::try_reuse(&options)? {
+        return Ok(());
+    }
+
     // Setup winit event loop.
     let window_event_loop = EventLoop::<Event>::with_user_event().build()?;
 

@@ -4,7 +4,6 @@ use crate::ConfigMonitor;
 use glutin::config::GetGlConfig;
 use std::borrow::Cow;
 use std::cmp::min;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::OsStr;
@@ -17,6 +16,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 #[cfg(unix)]
 use std::sync::Arc;
+#[cfg(plasma)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, f32, mem};
 
@@ -48,11 +49,15 @@ use alacritty_terminal::vte::ansi::NamedColor;
 use crate::cli::{IpcConfig, ParsedOptions};
 use crate::cli::{Options as CliOptions, WindowOptions};
 use crate::clipboard::Clipboard;
+#[cfg(plasma)]
+use crate::config::scrolling::Visibility;
 use crate::config::ui_config::{HintAction, HintInternalAction};
 use crate::config::{self, UiConfig};
 use crate::daemon::spawn_daemon;
 use crate::display::color::Rgb;
 use crate::display::hint::HintMatch;
+#[cfg(plasma)]
+use crate::display::scrollbar::Scrollbar;
 use crate::display::window::{ImeInhibitor, Window};
 use crate::display::{Display, Preedit, SizeInfo};
 use crate::input::{self, ActionContext as _, FONT_SIZE_STEP};
@@ -63,6 +68,8 @@ use crate::message_bar::{Message, MessageBuffer};
 #[cfg(unix)]
 use crate::polling::ipc::{self, SocketReply};
 use crate::scheduler::{Scheduler, TimerId, Topic};
+#[cfg(plasma)]
+use crate::window_context::TabAction;
 use crate::window_context::WindowContext;
 #[cfg(not(windows))]
 use alacritty_terminal::tty::foreground_process_path;
@@ -169,19 +176,44 @@ impl Processor {
     }
 
     /// Create a new terminal window.
-    pub fn create_window(
+    fn create_window(
         &mut self,
         event_loop: &ActiveEventLoop,
         options: WindowOptions,
+        #[cfg(target_os = "linux")] launch: Option<Box<ipc::Launch>>,
     ) -> Result<(), Box<dyn Error>> {
-        let gl_config = self.gl_config.as_ref().unwrap();
+        // No context may be current while EGL creates another Wayland context.
+        for window_context in self.windows.values_mut() {
+            window_context.display.make_not_current();
+        }
 
         // Override config with CLI/IPC options.
         let mut config_overrides = options.config_overrides();
         #[cfg(unix)]
         config_overrides.extend_from_slice(&self.global_ipc_options);
-        let mut config = self.config.clone();
-        config = config_overrides.override_config_rc(config);
+        #[cfg(target_os = "linux")]
+        let independent = launch.is_some() || options.launch.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let independent = false;
+        let base = self.cli_options.window_config(&self.config, independent);
+        let config = config_overrides.override_config_rc(base);
+        #[cfg(target_os = "linux")]
+        let mut options = options;
+        #[cfg(target_os = "linux")]
+        if let Some(mut launch) = launch {
+            launch.apply_environment(&config);
+            options.launch = Some(Arc::from(launch));
+        }
+
+        let Some(gl_config) = &self.gl_config else {
+            // First IPC window in daemon mode also needs the launch overrides.
+            let mut window =
+                WindowContext::initial(event_loop, self.proxy.clone(), config, options)?;
+            window.window_config = config_overrides;
+            self.gl_config = Some(window.display.gl_context().config());
+            self.windows.insert(window.id(), window);
+            return Ok(());
+        };
 
         let window_context = WindowContext::additional(
             gl_config,
@@ -310,10 +342,13 @@ impl ApplicationHandler<Event> for Processor {
                     .iter_mut()
                     .filter(|(id, _)| window_id.is_none() || window_id == Some(*id))
                 {
+                    let config = self
+                        .cli_options
+                        .window_config(&self.config, window_context.independent_launch());
                     if ipc_config.reset {
-                        window_context.reset_window_config(self.config.clone());
+                        window_context.reset_window_config(config);
                     } else {
-                        window_context.add_window_config(self.config.clone(), &options);
+                        window_context.add_window_config(config, &options);
                     }
                 }
 
@@ -374,29 +409,35 @@ impl ApplicationHandler<Event> for Processor {
                     }
 
                     for window_context in self.windows.values_mut() {
-                        window_context.update_config(self.config.clone());
+                        let config = self
+                            .cli_options
+                            .window_config(&self.config, window_context.independent_launch());
+                        window_context.update_config(config);
                     }
                 }
             },
             // Create a new terminal window.
             (EventType::CreateWindow(options), _) => {
-                // XXX Ensure that no context is current when creating a new window,
-                // otherwise it may lock the backing buffer of the
-                // surface of current context when asking
-                // e.g. EGL on Wayland to create a new context.
-                for window_context in self.windows.values_mut() {
-                    window_context.display.make_not_current();
-                }
-
-                if self.gl_config.is_none() {
-                    // Handle initial window creation in daemon mode.
-                    if let Err(err) = self.create_initial_window(event_loop, options) {
-                        self.initial_window_error = Some(err);
-                        event_loop.exit();
-                    }
-                } else if let Err(err) = self.create_window(event_loop, options) {
+                if let Err(err) = self.create_window(
+                    event_loop,
+                    options,
+                    #[cfg(target_os = "linux")]
+                    None,
+                ) {
                     error!("Could not open window: {err:?}");
                 }
+            },
+            #[cfg(target_os = "linux")]
+            (EventType::Launch(options, launch, stream), _) => {
+                let result = if event_loop.exiting() || !launch.compatible(&self.config) {
+                    None
+                } else {
+                    Some(
+                        self.create_window(event_loop, options, Some(launch))
+                            .map_err(|err| err.to_string()),
+                    )
+                };
+                let _ = serde_json::to_writer(&*stream, &result);
             },
             // Shutdown all windows.
             #[cfg(unix)]
@@ -417,23 +458,18 @@ impl ApplicationHandler<Event> for Processor {
             },
             (EventType::Terminal(TerminalEvent::Wakeup), Some(window_id)) => {
                 if let Some(window_context) = self.windows.get_mut(window_id) {
+                    #[cfg(plasma)]
+                    if event.session_id.is_some_and(|id| !window_context.is_active(id)) {
+                        return;
+                    }
                     window_context.dirty = true;
                     if window_context.display.window.has_frame {
                         window_context.display.window.request_redraw();
                     }
                 }
             },
-            (EventType::Terminal(TerminalEvent::Exit), Some(window_id)) => {
-                // Remove the closed terminal.
-                let window_context = match self.windows.entry(*window_id) {
-                    // Don't exit when terminal exits if user asked to hold the window.
-                    Entry::Occupied(window_context)
-                        if !window_context.get().display.window.hold =>
-                    {
-                        window_context.remove()
-                    },
-                    _ => return,
-                };
+            (EventType::CloseWindow, Some(window_id)) => {
+                let Some(window_context) = self.windows.remove(window_id) else { return };
 
                 // Unschedule pending events.
                 self.scheduler.unschedule_window(window_context.id());
@@ -446,6 +482,16 @@ impl ApplicationHandler<Event> for Processor {
                     }
 
                     event_loop.exit();
+                }
+            },
+            #[cfg(plasma)]
+            (EventType::PrepareScrollbar, Some(id)) => {
+                // Keep plugin initialization outside the terminal lock.
+                if let Some(window) = self.windows.get_mut(id) {
+                    let timer = TimerId::new(Topic::PrepareScrollbar, *id);
+                    if !self.scheduler.scheduled(timer) {
+                        window.display.prepare_scrollbar();
+                    }
                 }
             },
             // NOTE: This event bypasses batching to minimize input latency.
@@ -465,7 +511,7 @@ impl ApplicationHandler<Event> for Processor {
                         &self.proxy,
                         &mut self.clipboard,
                         &mut self.scheduler,
-                        WinitEvent::UserEvent(Event::new(payload, *window_id)),
+                        WinitEvent::UserEvent(Event { payload, ..event }),
                     );
                 }
             },
@@ -531,13 +577,22 @@ pub struct Event {
     /// Limit event to a specific window.
     window_id: Option<WindowId>,
 
+    /// PTY events can outlive a tab or be delivered after the user switches tabs.
+    #[cfg(plasma)]
+    pub session_id: Option<usize>,
+
     /// Event payload.
-    payload: EventType,
+    pub payload: EventType,
 }
 
 impl Event {
     pub fn new<I: Into<Option<WindowId>>>(payload: EventType, window_id: I) -> Self {
-        Self { window_id: window_id.into(), payload }
+        Self {
+            window_id: window_id.into(),
+            payload,
+            #[cfg(plasma)]
+            session_id: None,
+        }
     }
 }
 
@@ -554,7 +609,14 @@ pub enum EventType {
     ConfigReload(PathBuf),
     Message(Message),
     Scroll(Scroll),
+    #[cfg(plasma)]
+    HideScrollbar,
+    #[cfg(plasma)]
+    PrepareScrollbar,
     CreateWindow(WindowOptions),
+    #[cfg(target_os = "linux")]
+    Launch(WindowOptions, Box<ipc::Launch>, Arc<UnixStream>),
+    CloseWindow,
     #[cfg(unix)]
     IpcConfig(IpcConfig),
     #[cfg(unix)]
@@ -690,6 +752,10 @@ pub struct ActionContext<'a, N, T> {
     pub dirty: &'a mut bool,
     pub occluded: &'a mut bool,
     pub preserve_title: bool,
+    #[cfg(target_os = "linux")]
+    pub launch: Option<&'a Arc<ipc::Launch>>,
+    #[cfg(plasma)]
+    pub tab_action: Option<TabAction>,
     #[cfg(not(windows))]
     pub master_fd: RawFd,
     #[cfg(not(windows))]
@@ -720,6 +786,14 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         self.terminal.scroll_display(scroll);
 
         let lines_changed = old_offset - self.terminal.grid().display_offset() as i32;
+        #[cfg(plasma)]
+        if lines_changed != 0
+            && self.config.scrollbar.visibility == Visibility::Auto
+            && !self.display.scrollbar.captured
+            && !self.display.scrollbar.hover
+        {
+            self.display.scrollbar.reveal(self.scheduler, self.display.window.id());
+        }
 
         // Keep track of manual display offset changes during search.
         if self.search_active() {
@@ -884,10 +958,27 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
                 continue;
             }
 
+            #[cfg(target_os = "linux")]
+            if arg == "--new-instance" {
+                continue;
+            }
             args.push(arg);
         }
 
+        #[cfg(target_os = "linux")]
+        args.push("--new-instance".into());
         self.spawn_daemon(&alacritty, &args);
+    }
+
+    fn quit(&mut self) {
+        let _ = self
+            .event_proxy
+            .send_event(Event::new(EventType::CloseWindow, self.display.window.id()));
+    }
+
+    #[cfg(plasma)]
+    fn tab_action(&mut self, action: TabAction) {
+        self.tab_action = Some(action);
     }
 
     #[cfg(not(windows))]
@@ -895,6 +986,11 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         let mut options = WindowOptions::default();
         options.terminal_options.working_directory =
             foreground_process_path(self.master_fd, self.shell_pid).ok();
+
+        #[cfg(target_os = "linux")]
+        {
+            options.launch = self.launch.cloned();
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -917,7 +1013,14 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         S: AsRef<OsStr>,
     {
         #[cfg(not(windows))]
-        let result = spawn_daemon(program, args, self.master_fd, self.shell_pid);
+        let result = spawn_daemon(
+            program,
+            args,
+            self.master_fd,
+            self.shell_pid,
+            #[cfg(target_os = "linux")]
+            self.launch.map(|launch| launch.env.as_slice()),
+        );
         #[cfg(windows)]
         let result = spawn_daemon(program, args);
 
@@ -1788,6 +1891,10 @@ pub struct Mouse {
     pub inside_text_area: bool,
     pub x: usize,
     pub y: usize,
+    #[cfg(plasma)]
+    pub over_tab_bar: bool,
+    #[cfg(plasma)]
+    pub tab_button: Option<MouseButton>,
 }
 
 impl Default for Mouse {
@@ -1806,6 +1913,10 @@ impl Default for Mouse {
             accumulated_scroll: Default::default(),
             x: Default::default(),
             y: Default::default(),
+            #[cfg(plasma)]
+            over_tab_bar: false,
+            #[cfg(plasma)]
+            tab_button: None,
         }
     }
 }
@@ -1820,7 +1931,7 @@ impl Mouse {
         let col = self.x.saturating_sub(size.padding_x() as usize) / (size.cell_width() as usize);
         let col = min(Column(col), size.last_column());
 
-        let line = self.y.saturating_sub(size.padding_y() as usize) / (size.cell_height() as usize);
+        let line = self.y.saturating_sub(size.grid_top() as usize) / (size.cell_height() as usize);
         let line = min(line, size.bottommost_line().0 as usize);
 
         term::viewport_to_point(display_offset, Point::new(line, col))
@@ -1846,12 +1957,213 @@ pub struct AccumulatedScroll {
 }
 
 impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
+    #[cfg(plasma)]
+    fn scrollbar_input(&mut self, event: &WindowEvent) -> bool {
+        use winit::window::CursorIcon;
+
+        let config = self.ctx.config.scrollbar;
+        let display = &mut self.ctx.display;
+        let bar = &mut display.scrollbar;
+        let mouse = &mut self.ctx.mouse;
+        let size = &display.size_info;
+        let scale = display.window.scale_factor;
+        let grid = self.ctx.terminal.grid();
+        let enabled = Scrollbar::enabled(config, *self.ctx.terminal.mode(), grid.history_size());
+        match event {
+            WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
+                if !state.is_pressed() {
+                    if !bar.captured {
+                        return false;
+                    }
+                    bar.grab = None;
+                    bar.captured = false;
+                    *self.ctx.dirty = true;
+                    if !bar.hover {
+                        self.reset_mouse_cursor();
+                    }
+                    return true;
+                }
+                if !bar.hover || !enabled || mouse.tab_button.is_some() {
+                    return false;
+                }
+                let Some(track) = bar.track(size, grid.history_size(), scale) else {
+                    return false;
+                };
+                let scroll = bar.press(track, grid.display_offset(), mouse.y as f64);
+                *self.ctx.dirty = true;
+                if let Some(scroll) = scroll {
+                    self.ctx.scroll(scroll);
+                }
+                true
+            },
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x, position.y);
+                let hover = enabled
+                    && !mouse.left_button_state.is_pressed()
+                    && !mouse.right_button_state.is_pressed()
+                    && !mouse.middle_button_state.is_pressed()
+                    && mouse.tab_button.is_none()
+                    && bar.hit(config, size, scale, x, y)
+                    && bar.track(size, grid.history_size(), scale).is_some();
+                if bar.hover != hover {
+                    bar.hover = hover;
+                    *self.ctx.dirty = true;
+                    if !hover && config.visibility == Visibility::Auto {
+                        bar.reveal(self.ctx.scheduler, display.window.id());
+                    }
+                }
+                if !hover && !bar.captured {
+                    return false;
+                }
+                if mouse.over_tab_bar {
+                    mouse.over_tab_bar = false;
+                    if let Some(tabs) = &mut display.tab_bar {
+                        *self.ctx.dirty |= tabs.hover(None);
+                    }
+                }
+                mouse.x = x as usize;
+                mouse.y = y as usize;
+                mouse.inside_text_area = false;
+                mouse.hint_highlight_dirty = true;
+                display.window.set_mouse_visible(true);
+                display.window.set_mouse_cursor(CursorIcon::Default);
+                if enabled {
+                    if let Some(grab) = bar.grab {
+                        if let Some(track) = bar.track(size, grid.history_size(), scale) {
+                            let scroll = track.drag(y, grab, grid.display_offset());
+                            self.ctx.scroll(scroll);
+                        }
+                    }
+                }
+                true
+            },
+            WindowEvent::MouseWheel { .. } if bar.captured => true,
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                if matches!(event, WindowEvent::Focused(false)) {
+                    bar.grab = None;
+                    bar.captured = false;
+                }
+                if bar.hover {
+                    bar.hover = false;
+                    *self.ctx.dirty = true;
+                    if config.visibility == Visibility::Auto {
+                        bar.reveal(self.ctx.scheduler, display.window.id());
+                    }
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
+    #[cfg(plasma)]
+    fn tab_bar_input(&mut self, event: &WindowEvent) -> bool {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+        use winit::window::CursorIcon;
+
+        use crate::display::tab_bar::Hit;
+
+        let mouse = &mut self.ctx.mouse;
+        // A press can remove the strip; never deliver its release to the next PTY.
+        if let WindowEvent::MouseInput { state: ElementState::Released, button, .. } = event {
+            if mouse.tab_button == Some(*button) {
+                mouse.tab_button = None;
+                return true;
+            }
+            return false;
+        }
+
+        let Some(bar) = self.ctx.display.tab_bar.as_mut() else { return false };
+        let bottom = f64::from(bar.height());
+        let hit = match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                // A selection or mouse-reporting drag belongs to the PTY where it started.
+                if mouse.left_button_state.is_pressed()
+                    || mouse.right_button_state.is_pressed()
+                    || mouse.middle_button_state.is_pressed()
+                {
+                    return false;
+                }
+                if position.y >= bottom {
+                    if mouse.over_tab_bar {
+                        mouse.over_tab_bar = false;
+                        *self.ctx.dirty |= bar.hover(None);
+                        self.reset_mouse_cursor();
+                    }
+                    return false;
+                }
+                mouse.x = position.x as usize;
+                mouse.y = position.y as usize;
+                mouse.inside_text_area = false;
+                mouse.hint_highlight_dirty = true;
+                mouse.over_tab_bar = true;
+                self.ctx.display.window.set_mouse_visible(true);
+                self.ctx.display.window.set_mouse_cursor(CursorIcon::Default);
+                *self.ctx.dirty |= bar.hover(Some((position.x, position.y)));
+                return true;
+            },
+            WindowEvent::CursorLeft { .. } => {
+                mouse.over_tab_bar = false;
+                *self.ctx.dirty |= bar.hover(None);
+                return false;
+            },
+            WindowEvent::MouseInput { button, .. } if mouse.over_tab_bar => {
+                mouse.tab_button = Some(*button);
+                if !matches!(button, MouseButton::Left | MouseButton::Middle) {
+                    return true;
+                }
+                bar.click(mouse.x as f64, mouse.y as f64, *button == MouseButton::Middle)
+            },
+            WindowEvent::MouseWheel { delta, .. } if mouse.over_tab_bar => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => x + y,
+                    MouseScrollDelta::PixelDelta(position) => {
+                        (position.x + position.y) as f32 / bar.height() as f32
+                    },
+                };
+                mouse.accumulated_scroll.y += lines as f64;
+                if mouse.accumulated_scroll.y.abs() >= 1. {
+                    self.ctx.tab_action = Some(if mouse.accumulated_scroll.y > 0. {
+                        TabAction::Previous
+                    } else {
+                        TabAction::Next
+                    });
+                    mouse.accumulated_scroll.y = 0.;
+                }
+                return true;
+            },
+            WindowEvent::Touch(touch) if touch.location.y < bottom => {
+                if touch.phase != TouchPhase::Ended {
+                    return true;
+                }
+                bar.click(touch.location.x, touch.location.y, false)
+            },
+            _ => return false,
+        };
+        *self.ctx.dirty = true;
+        self.ctx.tab_action = hit.map(|hit| match hit {
+            Hit::Select(index) => TabAction::Select(index),
+            Hit::Close(index) => TabAction::Close(index),
+            Hit::New => TabAction::New,
+        });
+        true
+    }
+
     /// Handle events from winit.
     pub fn handle_event(&mut self, event: WinitEvent<Event>) {
         match event {
             WinitEvent::UserEvent(Event { payload, .. }) => match payload {
                 EventType::SearchNext => self.ctx.goto_match(None),
                 EventType::Scroll(scroll) => self.ctx.scroll(scroll),
+                #[cfg(plasma)]
+                EventType::PrepareScrollbar => (),
+                #[cfg(plasma)]
+                EventType::HideScrollbar => {
+                    let id = TimerId::new(Topic::HideScrollbar, self.ctx.display.window.id());
+                    if !self.ctx.scheduler.scheduled(id) {
+                        *self.ctx.dirty |= self.ctx.display.scrollbar.hide();
+                    }
+                },
                 EventType::BlinkCursor => {
                     // Only change state when timeout isn't reached, since we could get
                     // BlinkCursor and BlinkCursorTimeout events at the same time.
@@ -1939,18 +2251,22 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                 },
                 #[cfg(unix)]
                 EventType::IpcConfig(_) | EventType::IpcGetConfig(..) | EventType::Shutdown => (),
+                #[cfg(target_os = "linux")]
+                EventType::Launch(..) => (),
                 EventType::Message(_)
                 | EventType::ConfigReload(_)
                 | EventType::CreateWindow(_)
+                | EventType::CloseWindow
                 | EventType::Frame => (),
             },
             WinitEvent::WindowEvent { event, .. } => {
+                #[cfg(plasma)]
+                if self.scrollbar_input(&event) || self.tab_bar_input(&event) {
+                    return;
+                }
+
                 match event {
-                    WindowEvent::CloseRequested => {
-                        // User asked to close the window, so no need to hold it.
-                        self.ctx.window().hold = false;
-                        self.ctx.terminal.exit();
-                    },
+                    WindowEvent::CloseRequested => self.ctx.quit(),
                     WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                         let old_scale_factor =
                             mem::replace(&mut self.ctx.window().scale_factor, scale_factor);
@@ -2082,21 +2398,48 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
 pub struct EventProxy {
     proxy: EventLoopProxy<Event>,
     window_id: WindowId,
+    #[cfg(plasma)]
+    pub session_id: usize,
+    #[cfg(plasma)]
+    pub visible: Arc<AtomicBool>,
 }
 
 impl EventProxy {
     pub fn new(proxy: EventLoopProxy<Event>, window_id: WindowId) -> Self {
-        Self { proxy, window_id }
+        #[cfg(plasma)]
+        static NEXT_SESSION: AtomicUsize = AtomicUsize::new(0);
+        Self {
+            proxy,
+            window_id,
+            #[cfg(plasma)]
+            session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            #[cfg(plasma)]
+            visible: Arc::new(AtomicBool::new(true)),
+        }
     }
 
     /// Send an event to the event loop.
     pub fn send_event(&self, event: EventType) {
-        let _ = self.proxy.send_event(Event::new(event, self.window_id));
+        let event = Event::new(event, self.window_id);
+        #[cfg(plasma)]
+        let event = Event { session_id: Some(self.session_id), ..event };
+        let _ = self.proxy.send_event(event);
     }
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: TerminalEvent) {
-        let _ = self.proxy.send_event(Event::new(event.into(), self.window_id));
+        // Hidden sessions keep parsing but must not wake the window for every PTY read.
+        #[cfg(plasma)]
+        if matches!(
+            event,
+            TerminalEvent::Wakeup
+                | TerminalEvent::MouseCursorDirty
+                | TerminalEvent::CursorBlinkingChange
+        ) && !self.visible.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        self.send_event(event.into());
     }
 }

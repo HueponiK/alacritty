@@ -25,6 +25,10 @@ impl TimerId {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Topic {
     SelectionScrolling,
+    #[cfg(plasma)]
+    HideScrollbar,
+    #[cfg(plasma)]
+    PrepareScrollbar,
     DelayedSearch,
     BlinkCursor,
     BlinkTimeout,

@@ -26,6 +26,8 @@ use crate::renderer::shader::ShaderError;
 pub mod platform;
 pub mod rects;
 mod shader;
+#[cfg(plasma)]
+mod tab_bar;
 mod text;
 
 pub use text::{GlyphCache, LoaderApi};
@@ -89,6 +91,10 @@ enum TextRendererProvider {
 pub struct Renderer {
     text_renderer: TextRendererProvider,
     rect_renderer: RectRenderer,
+    #[cfg(plasma)]
+    tab_bar: Option<Result<tab_bar::OverlayRenderer, ShaderError>>,
+    #[cfg(plasma)]
+    scrollbar: Option<Result<tab_bar::OverlayRenderer, ShaderError>>,
     robustness: bool,
 }
 
@@ -171,7 +177,15 @@ impl Renderer {
             }
         }
 
-        Ok(Self { text_renderer, rect_renderer, robustness })
+        Ok(Self {
+            text_renderer,
+            rect_renderer,
+            #[cfg(plasma)]
+            tab_bar: None,
+            #[cfg(plasma)]
+            scrollbar: None,
+            robustness,
+        })
     }
 
     pub fn draw_cells<I: Iterator<Item = RenderableCell>>(
@@ -334,7 +348,7 @@ impl Renderer {
                 size.padding_x() as i32,
                 size.padding_y() as i32,
                 size.width() as i32 - 2 * size.padding_x() as i32,
-                size.height() as i32 - 2 * size.padding_y() as i32,
+                (size.content_height() - 2. * size.padding_y()).max(0.) as i32,
             );
         }
     }

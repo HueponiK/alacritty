@@ -228,6 +228,11 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         for i in 0..self.ctx.config().key_bindings().len() {
             let binding = &self.ctx.config().key_bindings()[i];
             if let Some(action) = binding_action(binding) {
+                // Holding a shortcut must not destroy adjacent sessions or spawn a queue of shells.
+                #[cfg(plasma)]
+                if key.repeat && matches!(action, Action::CloseTab | Action::CreateNewTab) {
+                    continue;
+                }
                 action.execute(&mut self.ctx);
             }
         }

@@ -1,5 +1,6 @@
 //! Terminal window context.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fs::File;
 use std::io::Write;
@@ -8,6 +9,8 @@ use std::mem;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(plasma)]
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use glutin::config::Config as GlutinConfig;
@@ -36,7 +39,8 @@ use crate::config::UiConfig;
 use crate::display::Display;
 use crate::display::window::Window;
 use crate::event::{
-    ActionContext, Event, EventProxy, InlineSearchState, Mouse, SearchState, TouchPurpose,
+    ActionContext, Event, EventProxy, EventType, InlineSearchState, Mouse, SearchState,
+    TouchPurpose,
 };
 #[cfg(unix)]
 use crate::logging::LOG_TARGET_IPC_CONFIG;
@@ -44,29 +48,51 @@ use crate::message_bar::MessageBuffer;
 use crate::scheduler::Scheduler;
 use crate::{input, renderer};
 
+#[cfg(plasma)]
+mod tabs;
+#[cfg(plasma)]
+pub use tabs::TabAction;
+
 /// Event context for one individual Alacritty window.
 pub struct WindowContext {
     pub message_buffer: MessageBuffer,
     pub display: Display,
     pub dirty: bool,
-    event_queue: Vec<WinitEvent<Event>>,
-    terminal: Arc<FairMutex<Term<EventProxy>>>,
-    cursor_blink_timed_out: bool,
-    prev_bell_cmd: Option<Instant>,
+    event_queue: VecDeque<WinitEvent<Event>>,
+    session: Session,
+    #[cfg(target_os = "linux")]
+    launch: Option<Arc<crate::polling::ipc::Launch>>,
+    #[cfg(plasma)]
+    tabs: tabs::Tabs,
     modifiers: Modifiers,
-    inline_search_state: InlineSearchState,
-    search_state: SearchState,
-    notifier: Notifier,
     mouse: Mouse,
     touch: TouchPurpose,
     occluded: bool,
+    pub(crate) window_config: ParsedOptions,
+    config: Rc<UiConfig>,
+}
+
+/// A terminal and its PTY share a lifetime, independent of the window's renderer.
+struct Session {
+    #[cfg(plasma)]
+    id: usize,
+    #[cfg(plasma)]
+    visible: Arc<AtomicBool>,
+    /// While active the title lives in the window instead.
+    #[cfg(plasma)]
+    title: String,
+    hold: bool,
+    terminal: Arc<FairMutex<Term<EventProxy>>>,
+    cursor_blink_timed_out: bool,
+    prev_bell_cmd: Option<Instant>,
+    inline_search_state: InlineSearchState,
+    search_state: SearchState,
+    notifier: Notifier,
     preserve_title: bool,
     #[cfg(not(windows))]
     master_fd: RawFd,
     #[cfg(not(windows))]
     shell_pid: u32,
-    window_config: ParsedOptions,
-    config: Rc<UiConfig>,
 }
 
 impl WindowContext {
@@ -172,7 +198,49 @@ impl WindowContext {
         options: WindowOptions,
         proxy: EventLoopProxy<Event>,
     ) -> Result<Self, Box<dyn Error>> {
+        #[cfg(target_os = "linux")]
+        let launch = options.launch.clone();
+        let session = Session::new(&display, &config, options, proxy)?;
+        Ok(Self {
+            session,
+            #[cfg(target_os = "linux")]
+            launch,
+            #[cfg(plasma)]
+            tabs: Default::default(),
+            display,
+            config,
+            message_buffer: Default::default(),
+            window_config: Default::default(),
+            event_queue: Default::default(),
+            modifiers: Default::default(),
+            occluded: Default::default(),
+            mouse: Default::default(),
+            touch: Default::default(),
+            dirty: Default::default(),
+        })
+    }
+}
+
+impl Session {
+    fn new(
+        display: &Display,
+        config: &UiConfig,
+        #[allow(unused_mut)] mut options: WindowOptions,
+        proxy: EventLoopProxy<Event>,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut pty_config = config.pty_config();
+        #[cfg(target_os = "linux")]
+        if let Some(launch) = &options.launch {
+            let wd = pty_config.working_directory.take().unwrap_or_default();
+            let directory = launch.cwd.join(wd);
+            pty_config.working_directory =
+                Some(if directory.is_dir() { directory } else { launch.cwd.clone() });
+            if let Some(directory) = &mut options.terminal_options.working_directory {
+                if directory.is_relative() {
+                    *directory = launch.cwd.join(&*directory);
+                }
+            }
+        }
         options.terminal_options.override_pty_config(&mut pty_config);
 
         let preserve_title = options.window_identity.title.is_some();
@@ -198,6 +266,14 @@ impl WindowContext {
         // The PTY forks a process to run the shell on the slave side of the
         // pseudoterminal. A file descriptor for the master side is retained for
         // reading/writing to the shell.
+        #[cfg(target_os = "linux")]
+        let pty = tty::new_with_env(
+            &pty_config,
+            display.size_info.into(),
+            display.window.id().into(),
+            options.launch.as_ref().map(|launch| launch.env.as_slice()),
+        )?;
+        #[cfg(not(target_os = "linux"))]
         let pty = tty::new(&pty_config, display.size_info.into(), display.window.id().into())?;
 
         #[cfg(not(windows))]
@@ -231,30 +307,35 @@ impl WindowContext {
             event_proxy.send_event(TerminalEvent::CursorBlinkingChange.into());
         }
 
-        // Create context for the Alacritty window.
-        Ok(WindowContext {
+        Ok(Self {
+            #[cfg(plasma)]
+            id: event_proxy.session_id,
+            #[cfg(plasma)]
+            visible: event_proxy.visible,
+            #[cfg(plasma)]
+            title: config.window.identity.title.clone(),
+            hold: options.terminal_options.hold,
             preserve_title,
             terminal,
-            display,
             #[cfg(not(windows))]
             master_fd,
             #[cfg(not(windows))]
             shell_pid,
-            config,
             notifier: Notifier(loop_tx),
             cursor_blink_timed_out: Default::default(),
             prev_bell_cmd: Default::default(),
             inline_search_state: Default::default(),
-            message_buffer: Default::default(),
-            window_config: Default::default(),
             search_state: Default::default(),
-            event_queue: Default::default(),
-            modifiers: Default::default(),
-            occluded: Default::default(),
-            mouse: Default::default(),
-            touch: Default::default(),
-            dirty: Default::default(),
         })
+    }
+}
+
+impl WindowContext {
+    pub fn independent_launch(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.launch.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// Update the terminal window to the latest config.
@@ -265,7 +346,17 @@ impl WindowContext {
         self.config = self.window_config.override_config_rc(self.config.clone());
 
         self.display.update_config(&self.config);
-        self.terminal.lock().set_options(self.config.term_options());
+        self.session.terminal.lock().set_options(self.config.term_options());
+        #[cfg(plasma)]
+        for session in &mut self.tabs.background {
+            session.terminal.lock().set_options(self.config.term_options());
+            if !session.preserve_title
+                && (!self.config.window.dynamic_title
+                    || session.title == old_config.window.identity.title)
+            {
+                session.title.clone_from(&self.config.window.identity.title);
+            }
+        }
 
         // Reload cursor if its thickness has changed.
         if (old_config.cursor.thickness() - self.config.cursor.thickness()).abs() > f32::EPSILON {
@@ -302,12 +393,14 @@ impl WindowContext {
         // │ N  │       Y       │              Y              ││     Y     │
         // │ N  │       Y       │              N              ││     N     │
         // │ N  │       N       │              _              ││     Y     │
-        if !self.preserve_title
+        if !self.session.preserve_title
             && (!self.config.window.dynamic_title
                 || self.display.window.title() == old_config.window.identity.title)
         {
             self.display.window.set_title(self.config.window.identity.title.clone());
         }
+        #[cfg(plasma)]
+        self.tabs.update_bar(&mut self.display);
 
         let opaque = self.config.window_opacity() >= 1.;
 
@@ -327,7 +420,11 @@ impl WindowContext {
 
         // Update cursor blinking.
         let event = Event::new(TerminalEvent::CursorBlinkingChange.into(), None);
-        self.event_queue.push(event.into());
+        self.event_queue.push_back(event.into());
+        #[cfg(plasma)]
+        {
+            self.tabs.dirty = true;
+        }
 
         self.dirty = true;
     }
@@ -387,13 +484,13 @@ impl WindowContext {
         }
 
         // Redraw the window.
-        let terminal = self.terminal.lock();
+        let terminal = self.session.terminal.lock();
         self.display.draw(
             terminal,
             scheduler,
             &self.message_buffer,
             &self.config,
-            &mut self.search_state,
+            &mut self.session.search_state,
         );
     }
 
@@ -417,23 +514,56 @@ impl WindowContext {
                 // Continue to process all pending events.
             },
             event => {
-                self.event_queue.push(event);
+                self.event_queue.push_back(event);
                 return;
             },
         }
 
-        let mut terminal = self.terminal.lock();
+        self.process_events(
+            #[cfg(target_os = "macos")]
+            event_loop,
+            event_proxy,
+            clipboard,
+            scheduler,
+        );
 
-        let old_is_searching = self.search_state.history_index.is_some();
+        // A switch is a batching boundary: deliver subsequent input to the new PTY.
+        #[cfg(plasma)]
+        while let Some(action) = self.tabs.pending.take() {
+            self.tab_action(action, event_proxy, scheduler);
+            self.process_events(event_proxy, clipboard, scheduler);
+        }
+
+        // Don't request the next frame when we're just about to draw this one.
+        if self.dirty
+            && self.display.window.has_frame
+            && !self.occluded
+            && !matches!(event, WinitEvent::WindowEvent { event: WindowEvent::RedrawRequested, .. })
+        {
+            self.display.window.request_redraw();
+        }
+    }
+
+    fn process_events(
+        &mut self,
+        #[cfg(target_os = "macos")] event_loop: &ActiveEventLoop,
+        event_proxy: &EventLoopProxy<Event>,
+        clipboard: &mut Clipboard,
+        scheduler: &mut Scheduler,
+    ) {
+        let session = &mut self.session;
+        let mut terminal = session.terminal.lock();
+
+        let old_is_searching = session.search_state.history_index.is_some();
 
         let context = ActionContext {
-            cursor_blink_timed_out: &mut self.cursor_blink_timed_out,
-            prev_bell_cmd: &mut self.prev_bell_cmd,
+            cursor_blink_timed_out: &mut session.cursor_blink_timed_out,
+            prev_bell_cmd: &mut session.prev_bell_cmd,
             message_buffer: &mut self.message_buffer,
-            inline_search_state: &mut self.inline_search_state,
-            search_state: &mut self.search_state,
+            inline_search_state: &mut session.inline_search_state,
+            search_state: &mut session.search_state,
             modifiers: &mut self.modifiers,
-            notifier: &mut self.notifier,
+            notifier: &mut session.notifier,
             display: &mut self.display,
             mouse: &mut self.mouse,
             touch: &mut self.touch,
@@ -441,10 +571,14 @@ impl WindowContext {
             occluded: &mut self.occluded,
             terminal: &mut terminal,
             #[cfg(not(windows))]
-            master_fd: self.master_fd,
+            master_fd: session.master_fd,
             #[cfg(not(windows))]
-            shell_pid: self.shell_pid,
-            preserve_title: self.preserve_title,
+            shell_pid: session.shell_pid,
+            preserve_title: session.preserve_title,
+            #[cfg(target_os = "linux")]
+            launch: self.launch.as_ref(),
+            #[cfg(plasma)]
+            tab_action: None,
             config: &self.config,
             event_proxy,
             #[cfg(target_os = "macos")]
@@ -454,21 +588,76 @@ impl WindowContext {
         };
         let mut processor = input::Processor::new(context);
 
-        for event in self.event_queue.drain(..) {
+        while let Some(event) = self.event_queue.pop_front() {
+            if let WinitEvent::UserEvent(user_event) = &event {
+                #[cfg(plasma)]
+                if let Some(id) = user_event.session_id {
+                    if id != session.id {
+                        let WinitEvent::UserEvent(event) = event else { unreachable!() };
+                        self.tabs.background_event(id, event.payload, &mut processor.ctx);
+                        if self.tabs.pending.is_some() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if !self.tabs.background.is_empty()
+                        && !session.preserve_title
+                        && self.config.window.dynamic_title
+                    {
+                        let title = processor.ctx.display.window.title();
+                        self.tabs.dirty |= match &user_event.payload {
+                            EventType::Terminal(TerminalEvent::Title(next)) => title != next,
+                            EventType::Terminal(TerminalEvent::ResetTitle) => {
+                                title != self.config.window.identity.title
+                            },
+                            _ => false,
+                        };
+                    }
+                }
+
+                if matches!(user_event.payload, EventType::Terminal(TerminalEvent::Exit)) {
+                    if session.hold {
+                        continue;
+                    }
+                    #[cfg(plasma)]
+                    {
+                        self.tabs.pending = Some(TabAction::CloseActive);
+                    }
+                    #[cfg(not(plasma))]
+                    {
+                        let id = processor.ctx.display.window.id();
+                        let _ = event_proxy.send_event(Event::new(EventType::CloseWindow, id));
+                    }
+                    break;
+                }
+            }
             processor.handle_event(event);
+            #[cfg(plasma)]
+            if let Some(action) = processor.ctx.tab_action.take() {
+                self.tabs.pending = Some(action);
+                break;
+            }
+        }
+
+        #[cfg(plasma)]
+        if self.tabs.dirty {
+            self.tabs.update_bar(&mut self.display);
+            self.dirty |= self.display.tab_bar.is_some();
         }
 
         // Process DisplayUpdate events.
         if self.display.pending_update.dirty {
-            Self::submit_display_update(
+            let _common_size = Self::submit_display_update(
                 &mut terminal,
                 &mut self.display,
-                &mut self.notifier,
+                &mut session.notifier,
                 &self.message_buffer,
-                &mut self.search_state,
+                &mut session.search_state,
                 old_is_searching,
                 &self.config,
             );
+            #[cfg(plasma)]
+            self.tabs.resize(_common_size);
             self.dirty = true;
         }
 
@@ -481,16 +670,6 @@ impl WindowContext {
             );
             self.mouse.hint_highlight_dirty = false;
         }
-
-        // Don't call `request_redraw` when event is `RedrawRequested` since the `dirty` flag
-        // represents the current frame, but redraw is for the next frame.
-        if self.dirty
-            && self.display.window.has_frame
-            && !self.occluded
-            && !matches!(event, WinitEvent::WindowEvent { event: WindowEvent::RedrawRequested, .. })
-        {
-            self.display.window.request_redraw();
-        }
     }
 
     /// ID of this terminal context.
@@ -501,7 +680,7 @@ impl WindowContext {
     /// Write the ref test results to the disk.
     pub fn write_ref_test_results(&self) {
         // Dump grid state.
-        let mut grid = self.terminal.lock().grid().clone();
+        let mut grid = self.session.terminal.lock().grid().clone();
         grid.initialize_all();
         grid.truncate();
 
@@ -535,7 +714,7 @@ impl WindowContext {
         search_state: &mut SearchState,
         old_is_searching: bool,
         config: &UiConfig,
-    ) {
+    ) -> crate::display::SizeInfo {
         // Compute cursor positions before resize.
         let num_lines = terminal.screen_lines();
         let cursor_at_bottom = terminal.grid().cursor.point.line + 1 == num_lines;
@@ -545,7 +724,7 @@ impl WindowContext {
             search_state.direction == Direction::Left
         };
 
-        display.handle_update(terminal, notifier, message_buffer, search_state, config);
+        let size = display.handle_update(terminal, notifier, message_buffer, search_state, config);
 
         let new_is_searching = search_state.history_index.is_some();
         if !old_is_searching && new_is_searching {
@@ -557,10 +736,11 @@ impl WindowContext {
                 terminal.scroll_display(Scroll::Delta(-1));
             }
         }
+        size
     }
 }
 
-impl Drop for WindowContext {
+impl Drop for Session {
     fn drop(&mut self) {
         // Shutdown the terminal's PTY.
         let _ = self.notifier.0.send(Msg::Shutdown);

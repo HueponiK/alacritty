@@ -49,6 +49,8 @@ use crate::event::{
 };
 use crate::message_bar::{self, Message};
 use crate::scheduler::{Scheduler, TimerId, Topic};
+#[cfg(plasma)]
+use crate::window_context::TabAction;
 
 pub mod keyboard;
 
@@ -99,6 +101,9 @@ pub trait ActionContext<T: EventListener> {
     fn terminal(&self) -> &Term<T>;
     fn terminal_mut(&mut self) -> &mut Term<T>;
     fn spawn_new_instance(&mut self) {}
+    fn quit(&mut self) {}
+    #[cfg(plasma)]
+    fn tab_action(&mut self, _action: TabAction) {}
     #[cfg(target_os = "macos")]
     fn create_new_window(&mut self, _tabbing_id: Option<String>) {}
     #[cfg(not(target_os = "macos"))]
@@ -343,10 +348,9 @@ impl<T: EventListener> Execute<T> for Action {
             #[cfg(not(target_os = "macos"))]
             Action::Hide => ctx.window().set_visible(false),
             Action::Minimize => ctx.window().set_minimized(true),
-            Action::Quit => {
-                ctx.window().hold = false;
-                ctx.terminal_mut().exit();
-            },
+            Action::Quit => ctx.quit(),
+            #[cfg(target_os = "macos")]
+            Action::CloseTab => ctx.quit(),
             Action::IncreaseFontSize => ctx.change_font_size(FONT_SIZE_STEP),
             Action::DecreaseFontSize => ctx.change_font_size(-FONT_SIZE_STEP),
             Action::ResetFontSize => ctx.reset_font_size(),
@@ -408,6 +412,34 @@ impl<T: EventListener> Execute<T> for Action {
             Action::SpawnNewInstance => ctx.spawn_new_instance(),
             #[cfg(target_os = "macos")]
             Action::CreateNewWindow => ctx.create_new_window(None),
+            #[cfg(plasma)]
+            Action::CreateNewTab => ctx.tab_action(TabAction::New),
+            #[cfg(plasma)]
+            Action::CloseTab => ctx.tab_action(TabAction::CloseActive),
+            #[cfg(plasma)]
+            Action::SelectNextTab => ctx.tab_action(TabAction::Next),
+            #[cfg(plasma)]
+            Action::SelectPreviousTab => ctx.tab_action(TabAction::Previous),
+            #[cfg(plasma)]
+            Action::SelectLastTab => ctx.tab_action(TabAction::Last),
+            #[cfg(plasma)]
+            Action::SelectTab1 => ctx.tab_action(TabAction::Select(0)),
+            #[cfg(plasma)]
+            Action::SelectTab2 => ctx.tab_action(TabAction::Select(1)),
+            #[cfg(plasma)]
+            Action::SelectTab3 => ctx.tab_action(TabAction::Select(2)),
+            #[cfg(plasma)]
+            Action::SelectTab4 => ctx.tab_action(TabAction::Select(3)),
+            #[cfg(plasma)]
+            Action::SelectTab5 => ctx.tab_action(TabAction::Select(4)),
+            #[cfg(plasma)]
+            Action::SelectTab6 => ctx.tab_action(TabAction::Select(5)),
+            #[cfg(plasma)]
+            Action::SelectTab7 => ctx.tab_action(TabAction::Select(6)),
+            #[cfg(plasma)]
+            Action::SelectTab8 => ctx.tab_action(TabAction::Select(7)),
+            #[cfg(plasma)]
+            Action::SelectTab9 => ctx.tab_action(TabAction::Select(8)),
             #[cfg(target_os = "macos")]
             Action::CreateNewTab => {
                 // Tabs on macOS are not possible without decorations.
@@ -1074,7 +1106,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
         // Calculate Y position of the end of the last terminal line.
         let size = self.ctx.size_info();
-        let terminal_end = size.padding_y() as usize
+        let terminal_end = size.grid_top() as usize
             + size.cell_height() as usize * (size.screen_lines() + search_height);
 
         let mouse = self.ctx.mouse();
@@ -1094,6 +1126,11 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
     /// Icon state of the cursor.
     fn cursor_state(&mut self) -> CursorIcon {
+        #[cfg(plasma)]
+        if self.ctx.mouse().over_tab_bar {
+            return CursorIcon::Default;
+        }
+
         let display_offset = self.ctx.terminal().grid().display_offset();
         let point = self.ctx.mouse().point(&self.ctx.size_info(), display_offset);
         let hyperlink = self.ctx.terminal().grid()[point].hyperlink();
@@ -1124,8 +1161,8 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         let step = (SELECTION_SCROLLING_STEP * scale_factor) as i32;
 
         // Compute the height of the scrolling areas.
-        let end_top = max(min_height, size.padding_y() as i32);
-        let text_area_bottom = size.padding_y() + size.screen_lines() as f32 * size.cell_height();
+        let end_top = max(min_height, size.grid_top() as i32);
+        let text_area_bottom = size.grid_top() + size.screen_lines() as f32 * size.cell_height();
         let start_bottom = min(size.height() as i32 - min_height, text_area_bottom as i32);
 
         // Get distance from closest window boundary.

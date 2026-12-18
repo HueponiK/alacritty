@@ -17,6 +17,11 @@ use winit::window::WindowId;
 use crate::cli::{Options, SocketMessage};
 use crate::event::{Event, EventType};
 
+#[cfg(target_os = "linux")]
+mod reuse;
+#[cfg(target_os = "linux")]
+pub use reuse::{Launch, try_reuse};
+
 /// Environment variable name for the IPC socket path.
 const ALACRITTY_SOCKET_ENV: &str = "ALACRITTY_SOCKET";
 
@@ -50,6 +55,8 @@ impl IpcListener {
     /// Process the next IPC message.
     pub fn process_message(&mut self) -> Result<(), IoError> {
         let (stream, _) = self.socket.accept()?;
+        #[cfg(target_os = "linux")]
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
 
         self.data.clear();
         let mut reader = BufReader::new(&stream);
@@ -71,6 +78,16 @@ impl IpcListener {
         match message {
             SocketMessage::CreateWindow(options) => {
                 let event = Event::new(EventType::CreateWindow(options), None);
+                let _ = self.event_proxy.send_event(event);
+            },
+            #[cfg(target_os = "linux")]
+            SocketMessage::Launch(options, launch) => {
+                // Do not retain a serialized copy of the launching environment.
+                self.data = String::new();
+                if !reuse::confirm(&mut reader) {
+                    return Ok(());
+                }
+                let event = Event::new(EventType::Launch(options, launch, Arc::new(stream)), None);
                 let _ = self.event_proxy.send_event(event);
             },
             SocketMessage::Config(ipc_config) => {

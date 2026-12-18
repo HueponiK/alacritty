@@ -110,9 +110,6 @@ pub struct Window {
     /// Flag indicating whether redraw was requested.
     pub requested_redraw: bool,
 
-    /// Hold the window when terminal exits.
-    pub hold: bool,
-
     window: WinitWindow,
 
     /// Current window title.
@@ -204,7 +201,6 @@ impl Window {
         let is_x11 = matches!(window.window_handle().unwrap().as_raw(), RawWindowHandle::Xlib(_));
 
         Ok(Self {
-            hold: options.terminal_options.hold,
             requested_redraw: false,
             title: identity.title,
             current_mouse_cursor,
@@ -245,9 +241,11 @@ impl Window {
 
     /// Set the window title.
     #[inline]
-    pub fn set_title(&mut self, title: String) {
-        self.title = title;
-        self.window.set_title(&self.title);
+    pub fn set_title(&mut self, title: String) -> String {
+        if self.title != title {
+            self.window.set_title(&title);
+        }
+        std::mem::replace(&mut self.title, title)
     }
 
     /// Get the window title.
@@ -453,7 +451,7 @@ impl Window {
         let offset = if self.is_x11 { 1 } else { 0 };
         let nspot_x = f64::from(size.padding_x() + point.column.0 as f32 * size.cell_width());
         let nspot_y =
-            f64::from(size.padding_y() + (point.line + offset) as f32 * size.cell_height());
+            f64::from(size.grid_top() + (point.line + offset) as f32 * size.cell_height());
 
         // NOTE: some compositors don't like excluding too much and try to render popup at the
         // bottom right corner of the provided area, so exclude just the full-width char to not

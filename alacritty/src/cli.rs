@@ -66,6 +66,16 @@ pub struct Options {
     #[clap(long)]
     pub daemon: bool,
 
+    /// Start a separate process instead of reusing a running instance.
+    #[cfg(target_os = "linux")]
+    #[clap(long)]
+    pub new_instance: bool,
+
+    /// Configuration without the original process's CLI overrides.
+    #[cfg(target_os = "linux")]
+    #[clap(skip)]
+    pub base_config: Option<Rc<UiConfig>>,
+
     /// CLI options for config overrides.
     #[clap(skip)]
     pub config_options: ParsedOptions,
@@ -89,6 +99,38 @@ impl Options {
         options
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn can_reuse(&self) -> bool {
+        !self.new_instance
+            && !self.daemon
+            && !self.ref_test
+            && !self.print_events
+            && self.embed.is_none()
+            && self.socket.is_none()
+            && self.quiet == 0
+            && self.verbose == 0
+            && std::env::var_os("WAYLAND_SOCKET").is_none()
+            && !self.config_options.iter().any(|(_, value)| {
+                value.get("debug").is_some()
+                    || value.get("ipc_socket").is_some()
+                    || value.get("general").is_some_and(|general| {
+                        general.get("ipc_socket").is_some()
+                            || general.get("live_config_reload").is_some()
+                    })
+            })
+    }
+
+    /// Choose the configuration before process-local -o overrides for independent launches.
+    pub fn window_config(&self, config: &Rc<UiConfig>, _independent: bool) -> Rc<UiConfig> {
+        #[cfg(target_os = "linux")]
+        if _independent {
+            if let Some(base) = &self.base_config {
+                return base.clone();
+            }
+        }
+        config.clone()
+    }
+
     /// Override configuration file with options from the CLI.
     pub fn override_config(&mut self, config: &mut UiConfig) {
         #[cfg(unix)]
@@ -103,6 +145,12 @@ impl Options {
 
         if config.debug.print_events {
             config.debug.log_level = max(config.debug.log_level, LevelFilter::Info);
+        }
+
+        // Automatic launches should not inherit -o arguments from the first invocation.
+        #[cfg(target_os = "linux")]
+        {
+            self.base_config = (!self.config_options.is_empty()).then(|| Rc::new(config.clone()));
         }
 
         // Replace CLI options.
@@ -263,6 +311,11 @@ pub enum SocketMessage {
 
     /// Read runtime Alacritty configuration.
     GetConfig(IpcGetConfig),
+
+    /// Internal Linux launch protocol, distinct from the public `msg create-window` command.
+    #[cfg(target_os = "linux")]
+    #[clap(skip)]
+    Launch(WindowOptions, Box<crate::polling::ipc::Launch>),
 }
 
 /// Migrate the configuration file.
@@ -313,6 +366,12 @@ pub struct WindowOptions {
     /// Override configuration file options [example: 'cursor.style="Beam"'].
     #[clap(short = 'o', long, num_args = 1..)]
     option: Vec<String>,
+
+    /// Only set after the IPC listener has accepted an automatic launch.
+    #[cfg(target_os = "linux")]
+    #[clap(skip)]
+    #[serde(skip)]
+    pub launch: Option<std::sync::Arc<crate::polling::ipc::Launch>>,
 }
 
 impl WindowOptions {
@@ -438,6 +497,24 @@ mod tests {
     #[cfg(target_os = "linux")]
     use clap_complete::Shell;
     use toml::Table;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn independent_windows_do_not_share_cli_overrides() {
+        let mut host = Options::parse_from(["alacritty", "-o", "env.HOST_ONLY='first'"]);
+        host.config_options = host.window_options.config_overrides();
+        let mut config = UiConfig::default();
+        host.override_config(&mut config);
+        let config = Rc::new(config);
+
+        let launch = Options::parse_from(["alacritty", "-o", "env.CLIENT_ONLY='second'"]);
+        let mut overrides = launch.window_options.config_overrides();
+        let next = overrides.override_config_rc(host.window_config(&config, true));
+        assert_eq!(next.env["CLIENT_ONLY"], "second");
+        assert!(!next.env.contains_key("HOST_ONLY"));
+        assert_eq!(config.env["HOST_ONLY"], "first");
+        assert!(!config.env.contains_key("CLIENT_ONLY"));
+    }
 
     #[test]
     fn dynamic_title_ignoring_options_by_default() {

@@ -61,6 +61,10 @@ pub mod color;
 pub mod content;
 pub mod cursor;
 pub mod hint;
+#[cfg(plasma)]
+pub(crate) mod scrollbar;
+#[cfg(plasma)]
+pub mod tab_bar;
 pub mod window;
 
 mod bell;
@@ -149,6 +153,11 @@ pub struct SizeInfo<T = f32> {
     /// Terminal window height.
     height: T,
 
+    /// Space above the terminal reserved for the tab strip.
+    #[cfg(plasma)]
+    #[serde(default)]
+    tab_height: T,
+
     /// Width of individual cell.
     cell_width: T,
 
@@ -173,6 +182,8 @@ impl From<SizeInfo<f32>> for SizeInfo<u32> {
         Self {
             width: size_info.width as u32,
             height: size_info.height as u32,
+            #[cfg(plasma)]
+            tab_height: size_info.tab_height as u32,
             cell_width: size_info.cell_width as u32,
             cell_height: size_info.cell_height as u32,
             padding_x: size_info.padding_x as u32,
@@ -224,6 +235,18 @@ impl<T: Clone + Copy> SizeInfo<T> {
     pub fn padding_y(&self) -> T {
         self.padding_y
     }
+
+    /// Window-relative Y coordinate of the first terminal row.
+    #[inline]
+    pub fn grid_top(&self) -> T
+    where
+        T: std::ops::Add<Output = T>,
+    {
+        #[cfg(plasma)]
+        return self.padding_y + self.tab_height;
+        #[cfg(not(plasma))]
+        self.padding_y
+    }
 }
 
 impl SizeInfo<f32> {
@@ -251,6 +274,8 @@ impl SizeInfo<f32> {
         SizeInfo {
             width,
             height,
+            #[cfg(plasma)]
+            tab_height: 0.,
             cell_width,
             cell_height,
             padding_x: padding_x.floor(),
@@ -258,6 +283,14 @@ impl SizeInfo<f32> {
             screen_lines,
             columns,
         }
+    }
+
+    /// Available height for the grid, search and messages, including padding.
+    pub fn content_height(&self) -> f32 {
+        #[cfg(plasma)]
+        return self.height - self.tab_height;
+        #[cfg(not(plasma))]
+        self.height
     }
 
     #[inline]
@@ -272,8 +305,8 @@ impl SizeInfo<f32> {
     pub fn contains_point(&self, x: usize, y: usize) -> bool {
         x <= (self.padding_x + self.columns as f32 * self.cell_width) as usize
             && x > self.padding_x as usize
-            && y <= (self.padding_y + self.screen_lines as f32 * self.cell_height) as usize
-            && y > self.padding_y as usize
+            && y < (self.grid_top() + self.screen_lines as f32 * self.cell_height) as usize
+            && y >= self.grid_top() as usize
     }
 
     /// Calculate padding to spread it evenly around the terminal content.
@@ -343,6 +376,11 @@ pub struct Display {
     pub window: Window,
 
     pub size_info: SizeInfo,
+
+    #[cfg(plasma)]
+    pub tab_bar: Option<tab_bar::TabBar>,
+    #[cfg(plasma)]
+    pub(crate) scrollbar: scrollbar::Scrollbar,
 
     /// Hint highlighted by the mouse.
     pub highlighted_hint: Option<HintMatch>,
@@ -529,6 +567,10 @@ impl Display {
             size_info,
             font_size,
             window,
+            #[cfg(plasma)]
+            tab_bar: None,
+            #[cfg(plasma)]
+            scrollbar: Default::default(),
             pending_renderer_update: Default::default(),
             vi_highlighted_hint_age: Default::default(),
             highlighted_hint_age: Default::default(),
@@ -647,7 +689,7 @@ impl Display {
     // XXX: this function must not call to any `OpenGL` related tasks. Renderer updates are
     // performed in [`Self::process_renderer_update`] right before drawing.
     //
-    /// Process update events.
+    /// Apply pending changes, returning the common area before per-session search UI.
     pub fn handle_update<T>(
         &mut self,
         terminal: &mut Term<T>,
@@ -655,7 +697,8 @@ impl Display {
         message_buffer: &MessageBuffer,
         search_state: &mut SearchState,
         config: &UiConfig,
-    ) where
+    ) -> SizeInfo
+    where
         T: EventListener,
     {
         let pending_update = mem::take(&mut self.pending_update);
@@ -688,38 +731,55 @@ impl Display {
         }
 
         let padding = config.window.padding(self.window.scale_factor as f32);
+        #[cfg(plasma)]
+        let tab_height = self.tab_bar.as_mut().map_or(0., |bar| {
+            bar.resize(width as u32, self.window.scale_factor) as f32
+        });
+        #[cfg(not(plasma))]
+        let tab_height = 0.;
 
         let mut new_size = SizeInfo::new(
             width,
-            height,
+            (height - tab_height).max(0.),
             cell_width,
             cell_height,
             padding.0,
             padding.1,
             config.window.dynamic_padding,
         );
+        #[cfg(plasma)]
+        {
+            // Keep GL and damage coordinates relative to the entire surface.
+            new_size.height = height;
+            new_size.tab_height = tab_height;
+        }
 
-        // Update number of column/lines in the viewport.
+        // Background sessions may have different search state.
         let search_active = search_state.history_index.is_some();
         let message_bar_lines = message_buffer.message().map_or(0, |m| m.text(&new_size).len());
-        let search_lines = usize::from(search_active);
-        new_size.reserve_lines(message_bar_lines + search_lines);
+        new_size.reserve_lines(message_bar_lines);
+        let common_size = new_size;
+        new_size.reserve_lines(usize::from(search_active));
 
         // Update resize increments.
         if config.window.resize_increments {
             self.window.set_resize_increments(PhysicalSize::new(cell_width, cell_height));
         }
 
-        // Resize when terminal when its dimensions have changed.
-        if self.size_info.screen_lines() != new_size.screen_lines
-            || self.size_info.columns() != new_size.columns()
+        // Resize the PTY independently of the renderer after a tab switch.
+        if terminal.screen_lines() != new_size.screen_lines
+            || terminal.columns() != new_size.columns()
         {
             // Resize PTY.
             pty_resize_handle.on_resize(new_size.into());
 
             // Resize terminal.
             terminal.resize(new_size);
+        }
 
+        if self.size_info.screen_lines() != new_size.screen_lines
+            || self.size_info.columns() != new_size.columns()
+        {
             // Resize damage tracking.
             self.damage_tracker.resize(new_size.screen_lines(), new_size.columns());
         }
@@ -734,6 +794,7 @@ impl Display {
             search_state.clear_focused_match();
         }
         self.size_info = new_size;
+        common_size
     }
 
     // NOTE: Renderer updates are split off, since platforms like Wayland require resize and other
@@ -794,6 +855,8 @@ impl Display {
 
         let cursor_point = terminal.grid().cursor.point;
         let total_lines = terminal.grid().total_lines();
+        #[cfg(plasma)]
+        let scrollback = (terminal.grid().history_size(), *terminal.mode());
         let metrics = self.glyph_cache.font_metrics();
         let size_info = self.size_info;
 
@@ -967,7 +1030,7 @@ impl Display {
 
             // Create a new rectangle for the background.
             let start_line = size_info.screen_lines() + search_offset;
-            let y = size_info.cell_height().mul_add(start_line as f32, size_info.padding_y());
+            let y = size_info.cell_height().mul_add(start_line as f32, size_info.grid_top());
 
             let bg = match message.ty() {
                 MessageType::Error => config.colors.normal.red,
@@ -1016,6 +1079,33 @@ impl Display {
             self.draw_hyperlink_preview(config, cursor_point, display_offset);
         }
 
+        #[cfg(plasma)]
+        if let Some(bar) = &mut self.tab_bar {
+            if self.renderer.draw_tab_bar(&size_info, bar) {
+                self.damage_tracker.frame().add_viewport_rect(
+                    &size_info,
+                    0,
+                    0,
+                    size_info.width() as i32,
+                    bar.height() as i32,
+                );
+            }
+        } else {
+            self.renderer.clear_tab_bar();
+        }
+
+        #[cfg(plasma)]
+        self.scrollbar.draw(
+            &mut self.renderer,
+            self.damage_tracker.frame(),
+            &size_info,
+            self.window.scale_factor,
+            config.scrollbar,
+            scrollback.0,
+            display_offset,
+            scrollback.1,
+        );
+
         // Notify winit that we're about to present.
         self.window.pre_present_notify();
 
@@ -1044,10 +1134,28 @@ impl Display {
         }
 
         self.damage_tracker.swap_damage();
+
+        #[cfg(plasma)]
+        self.scrollbar.after_present(
+            scheduler,
+            self.window.id(),
+            scrollbar::Scrollbar::enabled(config.scrollbar, scrollback.1, scrollback.0)
+                .then_some(scrollback.0),
+        );
+    }
+
+    #[cfg(plasma)]
+    pub(crate) fn prepare_scrollbar(&mut self) {
+        self.make_current();
+        if self.scrollbar.prepare(&mut self.renderer, &self.size_info, self.window.scale_factor) {
+            self.window.request_redraw();
+        }
     }
 
     /// Update to a new configuration.
     pub fn update_config(&mut self, config: &UiConfig) {
+        #[cfg(plasma)]
+        self.scrollbar.reset();
         self.damage_tracker.debug = config.debug.highlight_damage;
         self.visual_bell.update_config(&config.bell);
         self.colors = List::from(&config.colors);

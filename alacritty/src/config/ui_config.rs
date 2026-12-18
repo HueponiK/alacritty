@@ -30,7 +30,7 @@ use crate::config::debug::Debug;
 use crate::config::font::Font;
 use crate::config::general::General;
 use crate::config::mouse::Mouse;
-use crate::config::scrolling::Scrolling;
+use crate::config::scrolling::{Scrollbar, Scrolling};
 use crate::config::selection::Selection;
 use crate::config::terminal::Terminal;
 use crate::config::window::WindowConfig;
@@ -50,6 +50,9 @@ pub struct UiConfig {
 
     /// How much scrolling history to keep.
     pub scrolling: Scrolling,
+
+    /// Overlay scrollback control on Plasma builds.
+    pub scrollbar: Scrollbar,
 
     /// Cursor configuration.
     pub cursor: Cursor,

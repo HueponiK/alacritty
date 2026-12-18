@@ -48,12 +48,17 @@ pub fn spawn_daemon<I, S>(
     args: I,
     master_fd: RawFd,
     shell_pid: u32,
+    #[cfg(target_os = "linux")] environment: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
 ) -> io::Result<()>
 where
     I: IntoIterator<Item = S> + Copy,
     S: AsRef<OsStr>,
 {
     let mut command = Command::new(program);
+    #[cfg(target_os = "linux")]
+    if let Some(environment) = environment {
+        command.env_clear().envs(environment.iter().map(|(key, value)| (key, value)));
+    }
     command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 
     let working_directory = foreground_process_path(master_fd, shell_pid)

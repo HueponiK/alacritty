@@ -198,7 +198,7 @@ impl LoadGlyph for LoaderApi<'_> {
 
 fn update_projection(u_projection: GLint, size: &SizeInfo) {
     let width = size.width();
-    let height = size.height();
+    let height = size.content_height();
     let padding_x = size.padding_x();
     let padding_y = size.padding_y();
 

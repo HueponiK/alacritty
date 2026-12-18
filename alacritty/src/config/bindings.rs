@@ -220,8 +220,11 @@ pub enum Action {
     /// Create a new Alacritty window.
     CreateNewWindow,
 
-    /// Create new window in a tab.
+    /// Open a new terminal in a tab.
     CreateNewTab,
+
+    /// Close the active terminal tab.
+    CloseTab,
 
     /// Toggle fullscreen.
     ToggleFullscreen,
@@ -561,7 +564,30 @@ fn common_keybindings() -> Vec<KeyBinding> {
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", test)))]
+#[cfg(all(plasma, not(test)))]
+pub fn platform_key_bindings() -> Vec<KeyBinding> {
+    let mut bindings = bindings!(
+        KeyBinding;
+        "t",      ModifiersState::CONTROL | ModifiersState::SHIFT; Action::CreateNewTab;
+        "w",      ModifiersState::CONTROL | ModifiersState::SHIFT; Action::CloseTab;
+        "n",      ModifiersState::CONTROL | ModifiersState::SHIFT; Action::CreateNewWindow;
+        "1",      ModifiersState::ALT;                             Action::SelectTab1;
+        "2",      ModifiersState::ALT;                             Action::SelectTab2;
+        "3",      ModifiersState::ALT;                             Action::SelectTab3;
+        "4",      ModifiersState::ALT;                             Action::SelectTab4;
+        "5",      ModifiersState::ALT;                             Action::SelectTab5;
+        "6",      ModifiersState::ALT;                             Action::SelectTab6;
+        "7",      ModifiersState::ALT;                             Action::SelectTab7;
+        "8",      ModifiersState::ALT;                             Action::SelectTab8;
+        "9",      ModifiersState::ALT;                             Action::SelectTab9;
+        PageUp,   ModifiersState::CONTROL;                         Action::SelectPreviousTab;
+        PageDown, ModifiersState::CONTROL;                         Action::SelectNextTab;
+    );
+    bindings.extend(common_keybindings());
+    bindings
+}
+
+#[cfg(not(any(plasma, target_os = "macos", target_os = "windows", test)))]
 pub fn platform_key_bindings() -> Vec<KeyBinding> {
     common_keybindings()
 }
