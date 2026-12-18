@@ -263,15 +263,29 @@ If all goes well, this should place a binary at `target/release/alacritty`.
 
 ### Gentoo local overlay
 
-With write access to `DISTDIR` and a configured overlay named `local`, run
-`bash extra/linux/gentoo/stage.sh` to snapshot this checkout and its locked
-dependencies. Pass a different overlay name as the first argument if needed.
-The ebuild builds offline and honors the `X` and `wayland` USE flags.
+The live ebuild tracks `master` of the HueponiK fork. Portage fetches the
+repository and Cargo dependencies during unpack, then builds offline. Enable
+`wayland`, `X`, or both. No local source snapshot or manual vendoring is needed.
 
-Review `emerge -pv gui-terms/alacritty::local`, then install with
-`emerge -av gui-terms/alacritty::local` as root. This replaces the Gentoo
-package in slot 0. Re-run the staging script and reinstall after editing the
-source. The local snapshot is versioned below the final 0.18.0 release.
+With a [local overlay](https://wiki.gentoo.org/wiki/Creating_an_ebuild_repository)
+named `local` configured, run the following as root from the checkout:
+
+```sh
+pkgdir="$(portageq get_repo_path / local)/gui-terms/alacritty"
+install -Dm644 extra/linux/gentoo/alacritty-9999.ebuild "$pkgdir/alacritty-9999.ebuild"
+ebuild "$pkgdir/alacritty-9999.ebuild" manifest
+```
+
+Add `=gui-terms/alacritty-9999::local **` to
+`/etc/portage/package.accept_keywords` (or a file inside it if it is a
+directory). Keep the repository qualifier: Gentoo also ships a live ebuild.
+
+```sh
+emerge -av '=gui-terms/alacritty-9999::local'
+```
+
+This replaces the regular package in slot 0. Repeat the `emerge` command to
+rebuild from the latest commit. Local uncommitted changes are not included.
 
 ### macOS
 

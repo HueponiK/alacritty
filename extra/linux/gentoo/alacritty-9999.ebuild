@@ -4,16 +4,15 @@
 EAPI=8
 
 RUST_MIN_VER="1.85.0"
-inherit cargo desktop shell-completion
+inherit cargo desktop git-r3 shell-completion
 
-DESCRIPTION="GPU-accelerated terminal emulator with native Plasma tabs"
-HOMEPAGE="https://alacritty.org"
-SRC_URI="${P}-plasma.tar.gz"
-RESTRICT="fetch mirror"
+DESCRIPTION="GPU-accelerated terminal emulator with native Plasma tabs and overlay scrolling"
+HOMEPAGE="https://github.com/HueponiK/alacritty"
+EGIT_REPO_URI="${HOMEPAGE}.git"
+EGIT_BRANCH="master"
 
 LICENSE="Apache-2.0 BSD BSD-2 Boost-1.0 CC0-1.0 ISC MIT MPL-2.0 Unicode-3.0"
 SLOT="0"
-KEYWORDS="amd64"
 IUSE="wayland +X"
 REQUIRED_USE="|| ( wayland X )"
 
@@ -41,14 +40,10 @@ BDEPEND="app-text/scdoc dev-build/cmake virtual/pkgconfig"
 
 QA_FLAGS_IGNORED="usr/bin/alacritty"
 
-pkg_nofetch() {
-	einfo "Run bash extra/linux/gentoo/stage.sh in the Alacritty checkout."
-}
-
 src_unpack() {
-	# The snapshot includes cargo vendor's source mappings and locked dependencies.
-	default
-	cargo_gen_config
+	git-r3_src_unpack
+	cd "${S}" || die
+	cargo_live_src_unpack
 }
 
 src_configure() {
