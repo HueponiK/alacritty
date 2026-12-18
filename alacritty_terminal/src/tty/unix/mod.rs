@@ -1,7 +1,7 @@
 //! TTY related functionality.
 
 use std::error::Error;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
 use std::io::{Error as IoError, ErrorKind, Read};
 use std::mem::MaybeUninit;
@@ -131,29 +131,38 @@ struct ShellUser {
 impl ShellUser {
     /// look for shell, username, longname, and home dir in the respective environment variables
     /// before falling back on looking into `passwd`.
-    fn from_env() -> Result<Self, IoError> {
+    fn from_env(environment: Option<&[(OsString, OsString)]>) -> Result<Self, IoError> {
+        let var = |key: &str| match environment {
+            Some(vars) => vars
+                .iter()
+                .rev()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, value)| value.to_str())
+                .map(str::to_owned),
+            None => env::var(key).ok(),
+        };
         let mut buf = [0; 1024];
         let pw = get_pw_entry(&mut buf);
 
-        let user = match env::var("USER") {
-            Ok(user) => user,
-            Err(_) => match pw {
+        let user = match var("USER") {
+            Some(user) => user,
+            None => match pw {
                 Ok(ref pw) => pw.name.to_owned(),
                 Err(err) => return Err(err),
             },
         };
 
-        let home = match env::var("HOME") {
-            Ok(home) => home,
-            Err(_) => match pw {
+        let home = match var("HOME") {
+            Some(home) => home,
+            None => match pw {
                 Ok(ref pw) => pw.dir.to_owned(),
                 Err(err) => return Err(err),
             },
         };
 
-        let shell = match env::var("SHELL") {
-            Ok(shell) => shell,
-            Err(_) => match pw {
+        let shell = match var("SHELL") {
+            Some(shell) => shell,
+            None => match pw {
                 Ok(ref pw) => pw.shell.to_owned(),
                 Err(err) => return Err(err),
             },
@@ -198,9 +207,20 @@ fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
 
 /// Create a new TTY and return a handle to interact with it.
 pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> Result<Pty, IoError> {
+    new_with_env(config, window_size, window_id, None)
+}
+
+/// Open a PTY using an optional replacement for the inherited process environment.
+/// The replacement also determines the default user, home directory and login shell.
+pub fn new_with_env(
+    config: &Options,
+    window_size: WindowSize,
+    window_id: u64,
+    environment: Option<&[(OsString, OsString)]>,
+) -> Result<Pty, IoError> {
     let pty = openpty(None, Some(&window_size.to_winsize()))?;
     let (master, slave) = (pty.controller, pty.user);
-    from_fd(config, window_id, master, slave)
+    spawn(config, window_id, master, slave, environment)
 }
 
 /// Create a new TTY from a PTY's file descriptors.
@@ -209,6 +229,16 @@ pub fn from_fd(
     window_id: u64,
     master: OwnedFd,
     slave: OwnedFd,
+) -> Result<Pty, IoError> {
+    spawn(config, window_id, master, slave, None)
+}
+
+fn spawn(
+    config: &Options,
+    window_id: u64,
+    master: OwnedFd,
+    slave: OwnedFd,
+    environment: Option<&[(OsString, OsString)]>,
 ) -> Result<Pty, IoError> {
     let master_fd = master.as_raw_fd();
     let slave_fd = slave.as_raw_fd();
@@ -220,7 +250,7 @@ pub fn from_fd(
         let _ = termios::tcsetattr(&master, OptionalActions::Now, &termios);
     }
 
-    let user = ShellUser::from_env()?;
+    let user = ShellUser::from_env(environment)?;
 
     let mut builder = if let Some(shell) = config.shell.as_ref() {
         let mut cmd = Command::new(&shell.program);
@@ -236,6 +266,9 @@ pub fn from_fd(
     builder.stdout(slave);
 
     // Setup shell environment.
+    if let Some(environment) = environment {
+        builder.env_clear().envs(environment.iter().map(|(key, value)| (key, value)));
+    }
     let window_id = window_id.to_string();
     builder.env("ALACRITTY_WINDOW_ID", &window_id);
     builder.env("USER", user.user);
@@ -305,14 +338,17 @@ pub fn from_fd(
 
             Ok(Pty { child, file: File::from(master), signals, sig_id })
         },
-        Err(err) => Err(IoError::new(
-            err.kind(),
-            format!(
-                "Failed to spawn command '{}': {}",
-                builder.get_program().to_string_lossy(),
-                err
-            ),
-        )),
+        Err(err) => {
+            unregister_signal(sig_id);
+            Err(IoError::new(
+                err.kind(),
+                format!(
+                    "Failed to spawn command '{}': {}",
+                    builder.get_program().to_string_lossy(),
+                    err
+                ),
+            ))
+        },
     }
 }
 
@@ -455,6 +491,29 @@ unsafe fn set_nonblocking(fd: c_int) -> Result<(), IoError> {
 fn test_get_pw_entry() {
     let mut buf: [i8; 1024] = [0; 1024];
     let _pw = get_pw_entry(&mut buf).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pty_uses_launch_environment_and_window_identity() {
+    use crate::tty::Shell;
+
+    let environment = [
+        ("USER".into(), "launch-user".into()),
+        ("HOME".into(), "/launch-home".into()),
+        ("WINDOWID".into(), "stale".into()),
+        ("XDG_ACTIVATION_TOKEN".into(), "consumed".into()),
+    ];
+    let check = r#"test "$USER:$HOME:$WINDOWID:$ALACRITTY_WINDOW_ID" = launch-user:/launch-home:42:42 &&
+        test -z "${XDG_ACTIVATION_TOKEN+x}" && test "$PWD" = /"#;
+    let config = Options {
+        shell: Some(Shell::new("/bin/sh".into(), vec!["-c".into(), check.into()])),
+        working_directory: Some("/".into()),
+        ..Default::default()
+    };
+    let size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
+    let mut pty = new_with_env(&config, size, 42, Some(&environment)).unwrap();
+    assert!(pty.child.wait().unwrap().success());
 }
 
 /// Get the working directory of the process controlling the terminal.

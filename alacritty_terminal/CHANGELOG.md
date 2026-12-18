@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Web Assembly build support (without the PTY modules)
 - `tty::foreground_process_path` to query the working directory of a PTY's controlling process
+- `tty::new_with_env` to start a Unix PTY with a separate inherited environment
 
 ### Fixed
 
