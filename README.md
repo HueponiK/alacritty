@@ -48,6 +48,37 @@ Prebuilt binaries for macOS and Windows can also be downloaded from the
 For everyone else, the detailed instructions to install Alacritty can be found
 [here](INSTALL.md).
 
+### Gentoo: install this fork from a local overlay
+
+The [live ebuild](extra/linux/gentoo/alacritty-9999.ebuild) tracks this fork's
+`master` branch. Portage fetches the source and Rust dependencies automatically.
+Enable the `wayland` or `X` USE flag, or both.
+
+With a [local overlay](https://wiki.gentoo.org/wiki/Creating_an_ebuild_repository)
+named `local` configured, run these commands as root from the repository root:
+
+```sh
+repo=$(portageq get_repo_path / local) || exit 1
+pkgdir="$repo/gui-terms/alacritty"
+install -Dm644 extra/linux/gentoo/alacritty-9999.ebuild "$pkgdir/alacritty-9999.ebuild"
+ebuild "$pkgdir/alacritty-9999.ebuild" manifest
+```
+
+Add this line to `/etc/portage/package.accept_keywords` (or to a file inside
+it if it's a directory). The `::local` qualifier keeps Gentoo's upstream
+live ebuild masked.
+
+```text
+=gui-terms/alacritty-9999::local **
+```
+
+Run the following as root to replace the standard package. Repeat it whenever
+you want to rebuild from the latest commit:
+
+```sh
+emerge -av '=gui-terms/alacritty-9999::local'
+```
+
 ### Requirements
 
 - At least OpenGL ES 2.0
