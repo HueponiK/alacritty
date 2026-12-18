@@ -10,6 +10,8 @@ use crate::config::ui_config::{Program, StringVisitor};
 pub struct Terminal {
     /// OSC52 support mode.
     pub osc52: SerdeOsc52,
+    /// Maximum decoded graphics storage per screen, in MiB.
+    pub graphics_limit: Option<u32>,
     /// Path to a shell program to run on startup.
     pub shell: Option<Program>,
 }

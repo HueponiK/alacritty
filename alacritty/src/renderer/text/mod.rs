@@ -46,6 +46,14 @@ enum RenderingPass {
     SubpixelPass3 = 3,
 }
 
+/// Only split the grid into separate passes when images must go between them.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Layer {
+    Both,
+    Background,
+    Foreground,
+}
+
 pub trait TextRenderer<'a> {
     type Shader: TextShader;
     type RenderBatch: TextRenderBatch;
@@ -60,15 +68,28 @@ pub trait TextRenderer<'a> {
         size_info: &'b SizeInfo,
         glyph_cache: &'a mut GlyphCache,
         cells: I,
+        layer: Layer,
     ) {
-        self.with_api(size_info, |mut api| {
+        self.with_api(size_info, layer, |mut api| {
             for cell in cells {
                 api.draw_cell(cell, glyph_cache, size_info);
             }
         })
     }
 
-    fn with_api<'b: 'a, F, T>(&'b mut self, size_info: &'b SizeInfo, func: F) -> T
+    fn draw_backgrounds<'b: 'a>(&'b mut self, size_info: &'b SizeInfo, cells: &[RenderableCell]) {
+        self.with_api(size_info, Layer::Background, |mut api| {
+            // Only cell geometry and color are used. No glyph lookup or atlas switch.
+            let glyph = Glyph::default();
+            for cell in cells {
+                if cell.bg_alpha > 0. {
+                    api.add_render_item(cell, &glyph, size_info);
+                }
+            }
+        });
+    }
+
+    fn with_api<'b: 'a, F, T>(&'b mut self, size_info: &'b SizeInfo, layer: Layer, func: F) -> T
     where
         F: FnOnce(Self::RenderApi) -> T;
 
@@ -196,7 +217,7 @@ impl LoadGlyph for LoaderApi<'_> {
     }
 }
 
-fn update_projection(u_projection: GLint, size: &SizeInfo) {
+pub(super) fn update_projection(u_projection: GLint, size: &SizeInfo) {
     let width = size.width();
     let height = size.content_height();
     let padding_x = size.padding_x();

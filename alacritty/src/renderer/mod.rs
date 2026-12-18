@@ -23,6 +23,7 @@ use crate::gl;
 use crate::renderer::rects::{RectRenderer, RenderRect};
 use crate::renderer::shader::ShaderError;
 
+mod image;
 pub mod platform;
 pub mod rects;
 mod shader;
@@ -91,6 +92,7 @@ enum TextRendererProvider {
 pub struct Renderer {
     text_renderer: TextRendererProvider,
     rect_renderer: RectRenderer,
+    images: Option<Result<Box<image::ImageRenderer>, ShaderError>>,
     #[cfg(plasma)]
     tab_bar: Option<Result<tab_bar::OverlayRenderer, ShaderError>>,
     #[cfg(plasma)]
@@ -180,6 +182,7 @@ impl Renderer {
         Ok(Self {
             text_renderer,
             rect_renderer,
+            images: None,
             #[cfg(plasma)]
             tab_bar: None,
             #[cfg(plasma)]
@@ -196,10 +199,10 @@ impl Renderer {
     ) {
         match &mut self.text_renderer {
             TextRendererProvider::Gles2(renderer) => {
-                renderer.draw_cells(size_info, glyph_cache, cells)
+                renderer.draw_cells(size_info, glyph_cache, cells, text::Layer::Both)
             },
             TextRendererProvider::Glsl3(renderer) => {
-                renderer.draw_cells(size_info, glyph_cache, cells)
+                renderer.draw_cells(size_info, glyph_cache, cells, text::Layer::Both)
             },
         }
     }
@@ -268,13 +271,15 @@ impl Renderer {
 
         self.rect_renderer.draw(size_info, metrics, rects);
 
-        // Activate regular state again.
-        unsafe {
-            // Reset blending strategy.
-            gl::BlendFunc(gl::SRC1_COLOR, gl::ONE_MINUS_SRC1_COLOR);
+        self.restore_text_blend();
+        self.set_viewport(size_info);
+    }
 
-            // Restore viewport with padding.
-            self.set_viewport(size_info);
+    // GLES sets its own blend factors for every pass, including on devices without
+    // dual-source blending where SRC1_COLOR would be invalid.
+    fn restore_text_blend(&self) {
+        if matches!(self.text_renderer, TextRendererProvider::Glsl3(_)) {
+            unsafe { gl::BlendFunc(gl::SRC1_COLOR, gl::ONE_MINUS_SRC1_COLOR) }
         }
     }
 

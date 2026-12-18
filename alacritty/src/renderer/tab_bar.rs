@@ -46,10 +46,7 @@ impl Renderer {
                 thumb.height,
             );
             renderer.draw();
-            // GLES sets its own blend function for each text pass.
-            if matches!(self.text_renderer, TextRendererProvider::Glsl3(_)) {
-                gl::BlendFunc(gl::SRC1_COLOR, gl::ONE_MINUS_SRC1_COLOR);
-            }
+            self.restore_text_blend();
         }
         self.set_viewport(size);
     }

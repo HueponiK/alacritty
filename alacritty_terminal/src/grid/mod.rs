@@ -306,7 +306,8 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         }
     }
 
-    pub fn clear_viewport<D>(&mut self)
+    /// Clear the visible grid and return the number of rows scrolled into history.
+    pub fn clear_viewport<D>(&mut self) -> usize
     where
         T: ResetDiscriminant<D>,
         D: PartialEq,
@@ -330,6 +331,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         for line in (0..(self.lines - positions)).map(Line::from) {
             self.raw[line].reset(&self.cursor.template);
         }
+        positions
     }
 
     /// Completely reset the grid state.
@@ -484,6 +486,11 @@ impl<T> IndexMut<Point> for Grid<T> {
 
 /// Grid dimensions.
 pub trait Dimensions {
+    /// Pixel dimensions for graphics, when a display is attached.
+    fn cell_size(&self) -> [u32; 2] {
+        [1, 1]
+    }
+
     /// Total number of lines in the buffer, this includes scrollback and visible lines.
     fn total_lines(&self) -> usize;
 

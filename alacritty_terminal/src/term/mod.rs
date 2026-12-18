@@ -2,6 +2,7 @@
 
 use std::ops::{Index, IndexMut, Range};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{cmp, mem, ptr, slice, str};
 
 #[cfg(feature = "serde")]
@@ -14,6 +15,7 @@ use log::{debug, trace};
 use unicode_width::UnicodeWidthChar;
 
 use crate::event::{Event, EventListener};
+use crate::graphics::{Graphics, Palette, Quad};
 use crate::grid::{Dimensions, Grid, GridIterator, Scroll};
 use crate::index::{self, Boundary, Column, Direction, Line, Point, Side};
 use crate::selection::{Selection, SelectionRange, SelectionType};
@@ -286,6 +288,10 @@ pub struct Term<T> {
     /// primary grid. Otherwise it is the alternate screen buffer.
     inactive_grid: Grid<Cell>,
 
+    pub(crate) graphics: Option<Box<Graphics>>,
+    inactive_graphics: Option<Box<Graphics>>,
+    cell_size: [u32; 2],
+
     /// Index into `charsets`, pointing to what ASCII is currently being mapped to.
     active_charset: CharsetIndex,
 
@@ -349,6 +355,9 @@ pub struct Config {
     /// Whether to enable kitty keyboard protocol.
     pub kitty_keyboard: bool,
 
+    /// Decoded Kitty image budget per screen in MiB. Zero disables graphics.
+    pub graphics_limit: u32,
+
     /// OSC52 support mode.
     pub osc52: Osc52,
 }
@@ -361,6 +370,7 @@ impl Default for Config {
             default_cursor_style: Default::default(),
             vi_mode_cursor_style: Default::default(),
             kitty_keyboard: Default::default(),
+            graphics_limit: 256,
             osc52: Default::default(),
         }
     }
@@ -424,6 +434,9 @@ impl<T> Term<T> {
 
         Term {
             inactive_grid,
+            graphics: None,
+            inactive_graphics: None,
+            cell_size: dimensions.cell_size().map(|size| size.max(1)),
             scroll_region,
             event_proxy,
             damage,
@@ -513,6 +526,25 @@ impl<T> Term<T> {
             self.inactive_grid.update_history(self.config.scrolling_history);
         } else {
             self.grid.update_history(self.config.scrolling_history);
+        }
+
+        if self.config.graphics_limit != old_config.graphics_limit {
+            let limit = self.graphics_limit();
+            for screen in [&mut self.graphics, &mut self.inactive_graphics] {
+                if limit == 0 {
+                    *screen = None;
+                } else if let Some(graphics) = screen {
+                    graphics.trim(limit, usize::MAX);
+                }
+            }
+        }
+        if self.config.scrolling_history != old_config.scrolling_history {
+            if let Some(graphics) = &mut self.graphics {
+                graphics.resize(0, &self.grid, self.cell_size);
+            }
+            if let Some(graphics) = &mut self.inactive_graphics {
+                graphics.resize(0, &self.inactive_grid, self.cell_size);
+            }
         }
 
         if self.config.kitty_keyboard != old_config.kitty_keyboard {
@@ -651,6 +683,58 @@ impl<T> Term<T> {
         &mut self.grid
     }
 
+    pub fn graphics_limit(&self) -> usize {
+        self.config.graphics_limit.min(1024) as usize * 1024 * 1024
+    }
+
+    /// Collect visible textures by reference, advancing only visible animations.
+    pub fn render_images(
+        &mut self,
+        now: Instant,
+        palette: impl FnOnce(&Colors) -> Palette,
+        out: &mut Vec<Quad>,
+    ) -> Option<Duration> {
+        out.clear();
+        let graphics = self.graphics.as_mut()?;
+        graphics.render(&self.grid, self.cell_size, now, || palette(&self.colors), out)
+    }
+
+    pub(crate) fn finish_graphics(
+        &mut self,
+        [cols, rows]: [usize; 2],
+        reply: Option<String>,
+        dirty: bool,
+    ) where
+        T: EventListener,
+    {
+        if dirty {
+            self.mark_fully_damaged();
+        }
+        if rows > 0 {
+            // Finish immediately to the right of the image on its last row, as in kitty.
+            let cursor = self.grid.cursor.point;
+            let col = cursor.column.0.saturating_add(cols);
+            let wrap = col >= self.columns();
+            let down = rows - 1 + usize::from(wrap);
+            let end = self.scroll_region.end;
+            if self.scroll_region.contains(&cursor.line) {
+                let room = (end - cursor.line).0 as usize - 1;
+                if down > room {
+                    self.scroll_up_relative(self.scroll_region.start, down - room);
+                }
+                self.grid.cursor.point.line += down.min(room);
+            } else {
+                let room = (self.bottommost_line() - cursor.line).0 as usize;
+                self.grid.cursor.point.line += down.min(room);
+            }
+            self.grid.cursor.point.column = Column(if wrap { 0 } else { col });
+            self.grid.cursor.input_needs_wrap = false;
+        }
+        if let Some(reply) = reply {
+            self.event_proxy.send_event(Event::PtyWrite(reply));
+        }
+    }
+
     /// Resize terminal to new dimensions.
     pub fn resize<S: Dimensions>(&mut self, size: S) {
         let old_cols = self.columns();
@@ -659,7 +743,8 @@ impl<T> Term<T> {
         let num_cols = size.columns();
         let num_lines = size.screen_lines();
 
-        if old_cols == num_cols && old_lines == num_lines {
+        let cell_size = size.cell_size().map(|size| size.max(1));
+        if old_cols == num_cols && old_lines == num_lines && cell_size == self.cell_size {
             debug!("Term::resize dimensions unchanged");
             return;
         }
@@ -674,8 +759,21 @@ impl<T> Term<T> {
         self.vi_mode_cursor.point.line += delta;
 
         let is_alt = self.mode.contains(TermMode::ALT_SCREEN);
+        self.cell_size = cell_size;
+        let inactive_line = self.inactive_grid.cursor.point.line;
+        let active_line = self.grid.cursor.point.line;
         self.grid.resize(!is_alt, num_lines, num_cols);
         self.inactive_grid.resize(is_alt, num_lines, num_cols);
+        if let Some(graphics) = &mut self.graphics {
+            graphics.resize((self.grid.cursor.point.line - active_line).0, &self.grid, cell_size);
+        }
+        if let Some(graphics) = &mut self.inactive_graphics {
+            graphics.resize(
+                (self.inactive_grid.cursor.point.line - inactive_line).0,
+                &self.inactive_grid,
+                cell_size,
+            );
+        }
 
         // Invalidate selection and tabs only when necessary.
         if old_cols != num_cols {
@@ -721,6 +819,7 @@ impl<T> Term<T> {
 
             // Reset alternate screen contents.
             self.inactive_grid.reset_region(..);
+            self.inactive_graphics = None;
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
@@ -729,6 +828,7 @@ impl<T> Term<T> {
         self.set_keyboard_mode(keyboard_mode, KeyboardModesApplyBehavior::Replace);
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
+        mem::swap(&mut self.graphics, &mut self.inactive_graphics);
         self.mode ^= TermMode::ALT_SCREEN;
         self.selection = None;
         self.mark_fully_damaged();
@@ -759,6 +859,9 @@ impl<T> Term<T> {
 
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
+        if let Some(graphics) = &mut self.graphics {
+            graphics.scroll(region, lines as i32, &self.grid);
+        }
         self.mark_fully_damaged();
     }
 
@@ -778,6 +881,9 @@ impl<T> Term<T> {
         self.selection = self.selection.take().and_then(|s| s.rotate(self, &region, lines as i32));
 
         self.grid.scroll_up(&region, lines);
+        if let Some(graphics) = &mut self.graphics {
+            graphics.scroll(region.clone(), -(lines as i32), &self.grid);
+        }
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -799,6 +905,9 @@ impl<T> Term<T> {
 
         // Clear grid.
         self.grid.reset_region(..);
+        if let Some(graphics) = &mut self.graphics {
+            graphics.clear(&self.grid);
+        }
         self.mark_fully_damaged();
     }
 
@@ -1040,6 +1149,10 @@ impl<T> Term<T> {
 }
 
 impl<T> Dimensions for Term<T> {
+    fn cell_size(&self) -> [u32; 2] {
+        self.cell_size
+    }
+
     #[inline]
     fn columns(&self) -> usize {
         self.grid.columns()
@@ -1786,12 +1899,19 @@ impl<T: EventListener> Handler for Term<T> {
                 self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
             },
             ansi::ClearMode::All => {
+                if let Some(graphics) = &mut self.graphics {
+                    graphics.clear(&self.grid);
+                }
                 if self.mode.contains(TermMode::ALT_SCREEN) {
                     self.grid.reset_region(..);
                 } else {
                     let old_offset = self.grid.display_offset();
 
-                    self.grid.clear_viewport();
+                    let scrolled = self.grid.clear_viewport();
+                    if let Some(graphics) = &mut self.graphics {
+                        let region = Line(0)..Line(self.grid.screen_lines() as i32);
+                        graphics.scroll(region, -(scrolled as i32), &self.grid);
+                    }
 
                     // Compute number of lines scrolled by clearing the viewport.
                     let lines = self.grid.display_offset().saturating_sub(old_offset);
@@ -1804,6 +1924,9 @@ impl<T: EventListener> Handler for Term<T> {
             },
             ansi::ClearMode::Saved if self.history_size() > 0 => {
                 self.grid.clear_history();
+                if let Some(graphics) = &mut self.graphics {
+                    graphics.resize(0, &self.grid, self.cell_size);
+                }
 
                 self.vi_mode_cursor.point.line =
                     self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Cursor);
@@ -1840,6 +1963,8 @@ impl<T: EventListener> Handler for Term<T> {
         self.cursor_style = None;
         self.grid.reset();
         self.inactive_grid.reset();
+        self.graphics = None;
+        self.inactive_graphics = None;
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();

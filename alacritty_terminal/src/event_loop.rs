@@ -12,13 +12,14 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use log::error;
+use parking_lot::MutexGuard;
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 
 use crate::event::{self, Event, EventListener, WindowSize};
+use crate::graphics::{Processor, decode};
 use crate::sync::FairMutex;
 use crate::term::Term;
 use crate::{thread, tty};
-use vte::ansi;
 
 /// Max bytes to read from the PTY before forced terminal synchronization.
 pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
@@ -114,7 +115,8 @@ where
         let mut processed = 0;
 
         // Reserve the next terminal lock for PTY reading.
-        let _terminal_lease = Some(self.terminal.lease());
+        let mut lease = self.terminal.lease();
+        let mut dirty = false;
         let mut terminal = None;
 
         loop {
@@ -151,7 +153,14 @@ where
             }
 
             // Parse the incoming bytes.
-            state.parser.advance(&mut **terminal, &buf[..unprocessed]);
+            dirty |=
+                state.parser.advance_with(terminal, &buf[..unprocessed], |guard, cmd, data| {
+                    // Keep PTY command order without blocking rendering during decompression.
+                    let limit = guard.graphics_limit();
+                    MutexGuard::unlocked(guard, || {
+                        MutexGuard::unlocked(&mut lease, || decode::decode(cmd, data, limit))
+                    })
+                });
 
             processed += unprocessed;
             unprocessed = 0;
@@ -163,7 +172,7 @@ where
         }
 
         // Queue terminal redraw unless all processed bytes were synchronized.
-        if state.parser.sync_bytes_count() < processed && processed > 0 {
+        if dirty {
             self.event_proxy.send_event(Event::Wakeup);
         }
 
@@ -226,9 +235,10 @@ where
 
             'event_loop: loop {
                 // Wakeup the event loop when a synchronized update timeout was reached.
-                let handler = state.parser.sync_timeout();
-                let timeout =
-                    handler.sync_timeout().map(|st| st.saturating_duration_since(Instant::now()));
+                let timeout = state
+                    .parser
+                    .sync_timeout()
+                    .map(|st| st.saturating_duration_since(Instant::now()));
 
                 events.clear();
                 if let Err(err) = self.poll.wait(&mut events, timeout) {
@@ -401,7 +411,7 @@ impl EventLoopSender {
 pub struct State {
     write_list: VecDeque<Cow<'static, [u8]>>,
     writing: Option<Writing>,
-    parser: ansi::Processor,
+    parser: Processor,
 }
 
 impl State {

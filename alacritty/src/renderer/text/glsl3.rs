@@ -15,7 +15,7 @@ use crate::renderer::shader::{ShaderProgram, ShaderVersion};
 
 use super::atlas::{ATLAS_SIZE, Atlas};
 use super::{
-    Glyph, LoadGlyph, LoaderApi, RenderingGlyphFlags, RenderingPass, TextRenderApi,
+    Glyph, Layer, LoadGlyph, LoaderApi, RenderingGlyphFlags, RenderingPass, TextRenderApi,
     TextRenderBatch, TextRenderer, TextShader,
 };
 
@@ -150,7 +150,7 @@ impl<'a> TextRenderer<'a> for Glsl3Renderer {
     type RenderBatch = Batch;
     type Shader = TextShaderProgram;
 
-    fn with_api<'b: 'a, F, T>(&'b mut self, size_info: &'b SizeInfo, func: F) -> T
+    fn with_api<'b: 'a, F, T>(&'b mut self, size_info: &'b SizeInfo, layer: Layer, func: F) -> T
     where
         F: FnOnce(Self::RenderApi) -> T,
     {
@@ -165,6 +165,7 @@ impl<'a> TextRenderer<'a> for Glsl3Renderer {
         }
 
         let res = func(RenderApi {
+            layer,
             active_tex: &mut self.active_tex,
             batch: &mut self.batch,
             atlas: &mut self.atlas,
@@ -208,6 +209,7 @@ impl Drop for Glsl3Renderer {
 
 #[derive(Debug)]
 pub struct RenderApi<'a> {
+    layer: Layer,
     active_tex: &'a mut GLuint,
     batch: &'a mut Batch,
     atlas: &'a mut Vec<Atlas>,
@@ -231,7 +233,7 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
         }
 
         // Bind texture if necessary.
-        if *self.active_tex != self.batch.tex() {
+        if self.layer != Layer::Background && *self.active_tex != self.batch.tex() {
             unsafe {
                 gl::BindTexture(gl::TEXTURE_2D, self.batch.tex());
             }
@@ -239,14 +241,21 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
         }
 
         unsafe {
-            self.program.set_rendering_pass(RenderingPass::Background);
-            gl::DrawElementsInstanced(
-                gl::TRIANGLES,
-                6,
-                gl::UNSIGNED_INT,
-                ptr::null(),
-                self.batch.len() as GLsizei,
-            );
+            if self.layer != Layer::Foreground {
+                self.program.set_rendering_pass(RenderingPass::Background);
+                gl::DrawElementsInstanced(
+                    gl::TRIANGLES,
+                    6,
+                    gl::UNSIGNED_INT,
+                    ptr::null(),
+                    self.batch.len() as GLsizei,
+                );
+                if self.layer == Layer::Background {
+                    self.batch.clear();
+                    return;
+                }
+            }
+
             self.program.set_rendering_pass(RenderingPass::SubpixelPass1);
             gl::DrawElementsInstanced(
                 gl::TRIANGLES,

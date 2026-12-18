@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `graphics::Processor` for ANSI and Kitty graphics, and `Term::render_images` for visible images
+- **`Config::graphics_limit` to set the per-screen image storage limit in MiB**
 - Web Assembly build support (without the PTY modules)
 - `tty::foreground_process_path` to query the working directory of a PTY's controlling process
 - `tty::new_with_env` to start a Unix PTY with a separate inherited environment

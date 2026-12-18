@@ -17,6 +17,7 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 
 ### Added
 
+- Kitty graphics over the terminal stream, including Unicode placeholders and animation
 - macOS window menu and associated key bindings
 - Linux with Qt 6: terminal tabs with Ctrl+Shift+T to open, Ctrl+Shift+W to close,
   and Ctrl+PageUp / Ctrl+PageDown or Alt+1 through Alt+9 to switch

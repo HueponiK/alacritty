@@ -32,6 +32,7 @@ pub enum Topic {
     DelayedSearch,
     BlinkCursor,
     BlinkTimeout,
+    ImageAnimation,
     Frame,
 }
 

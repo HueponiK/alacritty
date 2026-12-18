@@ -25,7 +25,7 @@ pub trait LoadGlyph {
     fn clear(&mut self);
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct Glyph {
     pub tex_id: GLuint,
     pub multicolor: bool,

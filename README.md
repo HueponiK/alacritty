@@ -2,7 +2,7 @@
     <img width="200" alt="Alacritty Logo" src="https://raw.githubusercontent.com/alacritty/alacritty/master/extra/logo/compat/alacritty-term%2Bscanlines.png">
 </p>
 
-<h1 align="center">Alacritty - A fast, cross-platform, OpenGL terminal emulator, now with tabs and scrollbar!</h1>
+<h1 align="center">Alacritty - A fast, cross-platform, OpenGL terminal emulator, now with tabs, scrollbar and Kitty image support!</h1>
 
 <p align="center">
   <img alt="Alacritty - A fast, cross-platform, OpenGL terminal emulator"

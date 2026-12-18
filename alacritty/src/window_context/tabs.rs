@@ -42,7 +42,7 @@ pub(super) struct Tabs {
     active: usize,
     pub pending: Option<TabAction>,
     pub dirty: bool,
-    last_size: Option<(usize, usize)>,
+    last_size: Option<(usize, usize, [u32; 2])>,
 }
 
 impl Tabs {
@@ -65,7 +65,7 @@ impl Tabs {
 
     /// Resize hidden PTYs only when the common terminal area changes, not on each selection.
     pub fn resize(&mut self, size: SizeInfo) {
-        let dimensions = (size.columns(), size.screen_lines());
+        let dimensions = (size.columns(), size.screen_lines(), size.cell_size());
         if self.last_size == Some(dimensions) {
             return;
         }
@@ -221,6 +221,7 @@ impl WindowContext {
             Topic::SelectionScrolling,
             Topic::BlinkCursor,
             Topic::BlinkTimeout,
+            Topic::ImageAnimation,
         ] {
             scheduler.unschedule(TimerId::new(topic, window_id));
         }

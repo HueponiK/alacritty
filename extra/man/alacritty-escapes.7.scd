@@ -15,6 +15,15 @@ All whitespace in escape sequences is solely for formatting purposes and all
 relevant spaces are denoted as *SP*. The escape parameters are omitted for
 brevity.
 
+# Application Program Command - APC
+
+[[ *ESCAPE*
+:[ *STATUS*
+:[ *NOTE*
+|  _ESC \_ G ... ST_
+:  Partial
+:[ Kitty graphics: direct transmission, placements, Unicode placeholders and animation
+
 # ESC codes - ESC
 
 [[ *ESCAPE*

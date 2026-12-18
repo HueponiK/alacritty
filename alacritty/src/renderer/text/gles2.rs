@@ -15,7 +15,7 @@ use crate::renderer::{Error, GlExtensions};
 
 use super::atlas::{ATLAS_SIZE, Atlas};
 use super::{
-    Glyph, LoadGlyph, LoaderApi, RenderingGlyphFlags, RenderingPass, TextRenderApi,
+    Glyph, Layer, LoadGlyph, LoaderApi, RenderingGlyphFlags, RenderingPass, TextRenderApi,
     TextRenderBatch, TextRenderer, TextShader, glsl3,
 };
 
@@ -177,7 +177,7 @@ impl<'a> TextRenderer<'a> for Gles2Renderer {
         &self.program
     }
 
-    fn with_api<'b: 'a, F, T>(&'b mut self, _: &'b SizeInfo, func: F) -> T
+    fn with_api<'b: 'a, F, T>(&'b mut self, _: &'b SizeInfo, layer: Layer, func: F) -> T
     where
         F: FnOnce(Self::RenderApi) -> T,
     {
@@ -190,6 +190,7 @@ impl<'a> TextRenderer<'a> for Gles2Renderer {
         }
 
         let res = func(RenderApi {
+            layer,
             active_tex: &mut self.active_tex,
             batch: &mut self.batch,
             atlas: &mut self.atlas,
@@ -338,6 +339,7 @@ impl TextRenderBatch for Batch {
 
 #[derive(Debug)]
 pub struct RenderApi<'a> {
+    layer: Layer,
     active_tex: &'a mut GLuint,
     batch: &'a mut Batch,
     atlas: &'a mut Vec<Atlas>,
@@ -379,7 +381,7 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
             );
         }
 
-        if *self.active_tex != self.batch.tex() {
+        if self.layer != Layer::Background && *self.active_tex != self.batch.tex() {
             unsafe {
                 gl::BindTexture(gl::TEXTURE_2D, self.batch.tex());
             }
@@ -393,9 +395,15 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
             // https://github.com/servo/webrender/blob/master/webrender/doc/text-rendering.md.
 
             // Draw background.
-            self.program.set_rendering_pass(RenderingPass::Background);
-            gl::BlendFunc(gl::ONE, gl::ZERO);
-            gl::DrawElements(gl::TRIANGLES, num_indices, gl::UNSIGNED_SHORT, ptr::null());
+            if self.layer != Layer::Foreground {
+                self.program.set_rendering_pass(RenderingPass::Background);
+                gl::BlendFunc(gl::ONE, gl::ZERO);
+                gl::DrawElements(gl::TRIANGLES, num_indices, gl::UNSIGNED_SHORT, ptr::null());
+                if self.layer == Layer::Background {
+                    self.batch.clear();
+                    return;
+                }
+            }
 
             self.program.set_rendering_pass(RenderingPass::SubpixelPass1);
             if self.dual_source_blending {

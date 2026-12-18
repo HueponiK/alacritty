@@ -632,6 +632,16 @@ Windows: _"powershell"_
 	Example:
 		*shell* = { program = _"/bin/zsh"_, args = [_"-l"_] }
 
+*graphics_limit* = _<integer>_
+
+	Storage limit in MiB for Kitty graphics on each main and alternate screen.
+	Use _0_ to disable graphics. The maximum is _1024_. The GPU texture cache
+	is shared across tabs and limited to the smaller of this value and 256 MiB.
+	Send images directly through the terminal, including over SSH. File and
+	shared memory transfers are not accepted.
+
+	Default: _256_
+
 *osc52* = _"Disabled"_ | _"OnlyCopy"_ | _"OnlyPaste"_ | _"CopyPaste"_
 
 	Controls the ability to write to the system clipboard with the _OSC 52_

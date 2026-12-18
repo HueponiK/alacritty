@@ -6,6 +6,19 @@ look at the [alacritty-escapes(7) manpage].
 
 [alacritty-escapes(7) manpage]: ../extra/man/alacritty-escapes.7.scd
 
+## Inline images
+
+Applications can display images using the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
+Use direct transmission, for example `kitten icat --transfer-mode=stream picture.png`
+or `chafa --format=kitty picture.png`. This also works over SSH. If an application
+chooses a fallback based on the terminal name, select Kitty graphics in the
+application rather than changing `TERM`. Inside tmux, enable passthrough and
+use a client that supports Unicode placeholders.
+
+`terminal.graphics_limit` controls the per-screen image budget in MiB. Set it
+to `0` to disable graphics. Terminal output cannot open local files or shared
+memory objects through this protocol.
+
 ## Vi Mode
 
 The vi mode allows moving around Alacritty's viewport and scrollback using the

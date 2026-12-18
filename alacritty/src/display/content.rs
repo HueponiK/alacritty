@@ -285,7 +285,13 @@ impl RenderableCell {
             .underline_color()
             .map_or(fg, |underline| Self::compute_fg_rgb(content, underline, flags));
 
-        let zerowidth = cell.zerowidth();
+        // Kitty placeholder diacritics encode texture coordinates, not visible accents.
+        let zerowidth = if character == '\u{10eeee}' {
+            character = ' ';
+            None
+        } else {
+            cell.zerowidth()
+        };
         let hyperlink = cell.hyperlink();
 
         let extra = (zerowidth.is_some() || hyperlink.is_some()).then(|| {

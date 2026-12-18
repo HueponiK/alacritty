@@ -26,7 +26,8 @@ use winit::window::CursorIcon;
 use crossfont::{Rasterize, Rasterizer, Size as FontSize};
 use unicode_width::UnicodeWidthChar;
 
-use alacritty_terminal::event::{EventListener, OnResize, WindowSize};
+use alacritty_terminal::event::{Event as TerminalEvent, EventListener, OnResize, WindowSize};
+use alacritty_terminal::graphics::Quad;
 use alacritty_terminal::grid::Dimensions as TermDimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::selection::Selection;
@@ -317,6 +318,10 @@ impl SizeInfo<f32> {
 }
 
 impl TermDimensions for SizeInfo {
+    fn cell_size(&self) -> [u32; 2] {
+        [self.cell_width as u32, self.cell_height as u32]
+    }
+
     #[inline]
     fn columns(&self) -> usize {
         self.columns
@@ -419,6 +424,10 @@ pub struct Display {
 
     /// Damage tracker for the given display.
     pub damage_tracker: DamageTracker,
+
+    /// Reuse placement storage, dropping the snapshots immediately after compositing.
+    images: Vec<Quad>,
+    animating: bool,
 
     /// Font size used by the window.
     pub font_size: FontSize,
@@ -562,6 +571,8 @@ impl Display {
             frame_timer: FrameTimer::new(),
             raw_window_handle,
             damage_tracker,
+            images: Vec::new(),
+            animating: false,
             glyph_cache,
             hint_state,
             size_info,
@@ -732,9 +743,10 @@ impl Display {
 
         let padding = config.window.padding(self.window.scale_factor as f32);
         #[cfg(plasma)]
-        let tab_height = self.tab_bar.as_mut().map_or(0., |bar| {
-            bar.resize(width as u32, self.window.scale_factor) as f32
-        });
+        let tab_height = self
+            .tab_bar
+            .as_mut()
+            .map_or(0., |bar| bar.resize(width as u32, self.window.scale_factor) as f32);
         #[cfg(not(plasma))]
         let tab_height = 0.;
 
@@ -769,6 +781,7 @@ impl Display {
         // Resize the PTY independently of the renderer after a tab switch.
         if terminal.screen_lines() != new_size.screen_lines
             || terminal.columns() != new_size.columns()
+            || terminal.cell_size() != new_size.cell_size()
         {
             // Resize PTY.
             pty_resize_handle.on_resize(new_size.into());
@@ -874,8 +887,61 @@ impl Display {
         }
         terminal.reset_damage();
 
+        let cache_bytes = terminal.graphics_limit().min(256 * 1024 * 1024);
+        let delay = terminal.render_images(
+            Instant::now(),
+            |overrides| {
+                let colors = &config.colors;
+                let fg = foreground_color;
+                let bg = background_color;
+                std::array::from_fn(|index| {
+                    let color = match index {
+                        248 => bg,
+                        249 | 254 | 255 => fg,
+                        250 => colors.selection.background.color(fg, bg),
+                        251 => colors.selection.foreground.color(fg, bg),
+                        252 => overrides[NamedColor::Cursor]
+                            .map(Rgb)
+                            .unwrap_or_else(|| colors.cursor.background.color(fg, bg)),
+                        253 => colors.cursor.foreground.color(fg, bg),
+                        _ => overrides[index].map(Rgb).unwrap_or(self.colors[index]),
+                    };
+                    [color.r, color.g, color.b]
+                })
+            },
+            &mut self.images,
+        );
+
         // Drop terminal as early as possible to free lock.
         drop(terminal);
+
+        if self.animating || delay.is_some() {
+            let window_id = self.window.id();
+            let timer = TimerId::new(Topic::ImageAnimation, window_id);
+            scheduler.unschedule(timer);
+            self.animating = delay.is_some();
+            if let Some(delay) = delay {
+                let event = Event::new(EventType::Terminal(TerminalEvent::Wakeup), window_id);
+                scheduler.schedule(event, delay, false, timer);
+            }
+            // Keep compositor damage proportional to the image area. Text, placement changes
+            // and deletions already contribute damage from the terminal.
+            let frame = self.damage_tracker.frame();
+            if self.images.len() > 64 {
+                frame.mark_fully_damaged();
+            } else {
+                for image in &self.images {
+                    let [x, y, w, h] = image.dest;
+                    frame.add_viewport_rect(
+                        &size_info,
+                        (x + size_info.padding_x()) as i32,
+                        (y + size_info.grid_top()) as i32,
+                        (x + w).ceil() as i32 - x as i32,
+                        (y + h).ceil() as i32 - y as i32,
+                    );
+                }
+            }
+        }
 
         // Invalidate highlighted hints if grid has changed.
         self.validate_hint_highlights(display_offset);
@@ -938,7 +1004,8 @@ impl Display {
 
                 cell
             });
-            self.renderer.draw_cells(&size_info, glyph_cache, cells);
+            self.renderer.draw_grid(&size_info, glyph_cache, cells, &self.images, cache_bytes);
+            self.images.clear();
         }
 
         let mut rects = lines.rects(&metrics, &size_info);
