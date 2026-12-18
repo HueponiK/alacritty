@@ -101,6 +101,9 @@ impl Placement {
             (0, 0) => [width, height],
             (0, _) => [width * h / height, h],
             (_, 0) => [w, height * w / width],
+            // Kitty maps direct placements to the exact cell edges. Fitting each
+            // cropped strip independently would leave gaps or shift adjacent rows.
+            _ if !matches!(self.anchor, Anchor::Virtual) => [w, h],
             _ if w * height <= h * width => [w, height * w / width],
             _ => [width * h / height, h],
         };
@@ -536,16 +539,47 @@ mod tests {
     }
 
     #[test]
-    fn crop_offset_letterbox_and_viewport_clip() {
+    fn crop_offset_and_viewport_clip() {
         let mut placements = Placements::default();
         let grid = Grid::new(4, 4, 0);
         let put = cmd("a=p,x=10,y=5,w=4294967295,h=10,X=2,c=3,r=3");
         assert_eq!(placements.put(&put, 7, [30, 20], point(2, 0), CELL), Ok([3, 3]));
         let quad = &quads(&placements, &grid)[0];
-        assert_eq!(quad.dest, [22., 8., 18., 14.]);
+        assert_eq!(quad.dest, [22., 0., 18., 30.]);
         assert_eq!(quad.uv, [1. / 3., 0.25, 3. / 7., 0.5]);
         let put = cmd("a=p,r=5");
         assert_eq!(placements.put(&put, 8, [15, 3], point(0, 0), CELL), Ok([25, 5]));
+    }
+
+    #[test]
+    fn uneven_source_strips_fill_adjacent_rows_without_horizontal_shift() {
+        let mut placements = Placements::default();
+        let grid = Grid::new(3, 100, 0);
+        for (row, (y, h)) in [(0, 9), (9, 11), (20, 10)].into_iter().enumerate() {
+            let put = cmd(&format!("a=p,y={y},h={h},c=100,r=1"));
+            placements.put(&put, 1, [1000, 30], point(0, row as i32), CELL).unwrap();
+        }
+        let images = quads(&placements, &grid);
+        assert_eq!(images[0].dest, [0., 0., 1000., 10.]);
+        assert_eq!(images[1].dest, [0., 10., 1000., 10.]);
+        assert_eq!(images[2].dest, [0., 20., 1000., 10.]);
+        assert_eq!(images[1].uv, [0., 9. / 30., 1., 11. / 30.]);
+    }
+
+    #[test]
+    fn virtual_placement_fits_whole_image_before_clipping_placeholder_rows() {
+        let mut placements = Placements::default();
+        let mut grid = Grid::<Cell>::new(2, 2, 0);
+        let put = cmd("a=p,U=1,c=2,r=2");
+        placements.put(&put, 42, [40, 20], point(0, 0), CELL).unwrap();
+        for x in 0..2 {
+            let cell = &mut grid[point(x, 0)];
+            cell.c = '\u{10eeee}';
+            cell.fg = Color::Indexed(42);
+        }
+        let quad = &quads(&placements, &grid)[0];
+        assert_eq!(quad.dest, [0., 5., 20., 5.]);
+        assert_eq!(quad.uv, [0., 0., 1., 0.5]);
     }
 
     #[test]
