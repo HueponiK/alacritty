@@ -79,8 +79,23 @@ file. If an application captures your mouse clicks, which is indicated by a
 change in mouse cursor shape, you're required to hold <kbd>Shift</kbd> to bypass
 that.
 
+## Tabs
+
+On Linux builds with Qt 6, press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd>
+to open a shell in the current working directory. Use <kbd>Ctrl</kbd>
+<kbd>Page Up</kbd> and <kbd>Ctrl</kbd> <kbd>Page Down</kbd> to switch tabs, or
+click a tab. Press <kbd>Alt</kbd> with <kbd>1</kbd> through <kbd>9</kbd> to
+select a tab by position from the left. Each tab has its own scrollback,
+selection and search.
+
+Press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>W</kbd> to close the active tab, or
+middle-click a tab to close it. The bar hides when one tab remains. Closing
+the last tab closes the window. The window's close button closes all its tabs.
+
 ## Multi-Window
 
 Alacritty supports running multiple terminal emulators from the same Alacritty
 instance. New windows can be created either by using the `CreateNewWindow`
 keybinding action, or by executing the `alacritty msg create-window` subcommand.
+On Linux builds with Qt 6, <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd>
+opens a new window in the same process.

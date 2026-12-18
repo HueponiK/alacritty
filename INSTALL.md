@@ -242,6 +242,12 @@ filling in this section of the README.
 cargo build --release
 ```
 
+On Linux, installing Qt 6 Widgets development files, `pkg-config`, and a C++17
+compiler enables tabs. Set `ALACRITTY_PLASMA_TABS=1` when building to require
+them, or `ALACRITTY_PLASMA_TABS=0` to build without Qt. On Plasma, install the
+Qt 6 Plasma integration and Breeze style packages for the desktop theme.
+The tab bar appears when a second tab is opened.
+
 On Linux/BSD, if it is desired to build Alacritty without support for either the
 X11 or Wayland rendering backend the following commands can be used.
 

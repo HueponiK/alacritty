@@ -437,6 +437,37 @@ configuration. See *alacritty*(5) for full configuration format documentation.
 :[
 :  _"DecreaseFontSize"_
 
+## Linux with Qt 6
+
+[[ *key*
+:[ *mods*
+:[ *mode*
+:[ *action*
+|  _"T"_
+:  _"Control|Shift"_
+:[
+:  _"CreateNewTab"_
+|  _"W"_
+:  _"Control|Shift"_
+:[
+:  _"CloseTab"_
+|  _"N"_
+:  _"Control|Shift"_
+:[
+:  _"CreateNewWindow"_
+|  _"1"_ through _"9"_
+:  _"Alt"_
+:[
+:  _"SelectTab1"_ through _"SelectTab9"_
+|  _"PageUp"_
+:  _"Control"_
+:[
+:  _"SelectPreviousTab"_
+|  _"PageDown"_
+:  _"Control"_
+:[
+:  _"SelectNextTab"_
+
 ## Windows only
 
 [[ *key*

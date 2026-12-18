@@ -232,6 +232,23 @@ Limited to _100000_.
 
 	Default: _3_
 
+# SCROLLBAR
+
+The *[scrollbar]* table controls the overlay scrollbar on Linux with Qt 6.
+It does not change the terminal size. The scrollbar is hidden without scrollback,
+on the alternate screen and when an application captures mouse input.
+
+*visibility* = _"Auto"_ | _"Always"_ | _"Never"_
+
+	In _"Auto"_ mode the scrollbar appears when scrolling or moving the mouse
+to the edge of the window. Drag the thumb or click the track to move by a page.
+
+	Default: _"Auto"_
+
+*position* = _"Right"_ | _"Left"_
+
+	Default: _"Right"_
+
 # FONT
 
 This section documents the *[font]* table of the configuration file.
@@ -972,8 +989,13 @@ _https://docs.rs/winit/latest/winit/keyboard/enum.Key.html#variant.Dead_
 			Enter fullscreen without occupying another space.
 		*HideOtherApplications*
 			Hide all windows other than Alacritty.
+
+		_macOS and Linux with Qt 6:_
+
 		*CreateNewTab*
-			Create new window in a tab.
+			Open a new terminal tab in the foreground process's directory.
+		*CloseTab*
+			Close the active tab. Closing the last tab closes the window.
 		*SelectNextTab*
 			Select next tab.
 		*SelectPreviousTab*

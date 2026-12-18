@@ -18,6 +18,12 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 ### Added
 
 - macOS window menu and associated key bindings
+- Linux with Qt 6: terminal tabs with Ctrl+Shift+T to open, Ctrl+Shift+W to close,
+  and Ctrl+PageUp / Ctrl+PageDown or Alt+1 through Alt+9 to switch
+- Linux with Qt 6: Ctrl+Shift+N opens a new window in the same process
+- Linux with Qt 6: overlay scrollbar with `scrollbar.visibility` and `scrollbar.position`
+- Linux launches open a new window in a compatible running instance by default;
+  use `--new-instance` to start a separate process
 
 ### Fixed
 

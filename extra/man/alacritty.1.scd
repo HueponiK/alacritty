@@ -11,6 +11,13 @@ allows for extensive configuration. By integrating with other applications,
 rather than reimplementing their functionality, it manages to provide a flexible
 set of features with high performance.
 
+On Linux, a normal launch opens a new window in a compatible running Alacritty
+process on the same display. No daemon is required. The window uses the caller's
+working directory and environment, subject to the usual configuration and command
+line overrides. If no suitable process is available, Alacritty starts normally.
+Launches with a different configuration file, process-specific logging flags,
+*--ref-test*, *--embed*, *--socket* or *--daemon* start a separate process.
+
 # FLAGS
 
 *-h, --help*
@@ -24,6 +31,10 @@ set of features with high performance.
 *--daemon*
 
 	Do not spawn an initial window.
+
+*--new-instance* (Linux)
+
+	Start a separate process instead of reusing a running instance.
 
 *--print-events*
 
