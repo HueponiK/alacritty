@@ -261,6 +261,18 @@ cargo build --release --no-default-features --features=x11
 
 If all goes well, this should place a binary at `target/release/alacritty`.
 
+### Gentoo local overlay
+
+With write access to `DISTDIR` and a configured overlay named `local`, run
+`bash extra/linux/gentoo/stage.sh` to snapshot this checkout and its locked
+dependencies. Pass a different overlay name as the first argument if needed.
+The ebuild builds offline and honors the `X` and `wayland` USE flags.
+
+Review `emerge -pv gui-terms/alacritty::local`, then install with
+`emerge -av gui-terms/alacritty::local` as root. This replaces the Gentoo
+package in slot 0. Re-run the staging script and reinstall after editing the
+source. The local snapshot is versioned below the final 0.18.0 release.
+
 ### macOS
 
 ```sh
